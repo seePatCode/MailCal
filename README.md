@@ -16,6 +16,11 @@ Hostinger.
   accounts stay signed in side by side.
 - **Sidebar.** Every profile shows its account photo, an unread count, and buttons for
   Mail and Calendar.
+- **Text messages, if you want them.** Turn on **Profiles → Show Messages** for a
+  Google profile and the sidebar gains a Messages entry for Google Messages
+  (`messages.google.com`), with its own unread count, which you pair with your
+  Android phone. That view stays open while background checking is on, so new texts
+  can notify you and be counted.
 - **Links open in Chrome.** A link you click that leads outside the mail and calendar
   sites opens in Chrome, in the Chrome profile you matched to that MailCal profile. If
   Chrome isn't installed, your default browser is used. Redirects, such as a company
