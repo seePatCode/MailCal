@@ -21,6 +21,9 @@ Hostinger.
   (`messages.google.com`), with its own unread count, which you pair with your
   Android phone. That view stays open while background checking is on, so new texts
   can notify you and be counted.
+- **Facebook Messenger, likewise.** **Profiles → Show Messenger** adds an entry for
+  `messenger.com`, signed in separately inside that profile, with the unread count
+  taken from the page's title.
 - **Links open in Chrome.** A link you click that leads outside the mail and calendar
   sites opens in Chrome, in the Chrome profile you matched to that MailCal profile. If
   Chrome isn't installed, your default browser is used. Redirects, such as a company

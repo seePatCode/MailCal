@@ -10,10 +10,13 @@ struct Profile: Codable {
     var name: String
     var chromeDir: String?  // Chrome profile directory, e.g. "Default" or "Profile 1"
     var messages: Bool?  // show Google Messages (texts) for this profile
+    var messenger: Bool?  // show Facebook Messenger, kept in this profile's storage
     var provider: Provider?  // nil means Google, so profiles saved before this existed still load
     var kind: Provider { provider ?? .google }
     /// Messages is Google's, opt-in per profile, and gets its own entry in the sidebar.
     var hasTexts: Bool { kind == .google && messages == true }
+    /// The chat services this profile hosts; each is drawn as its own sidebar entry.
+    var chats: [Service] { (hasTexts ? [.messages] : []) + (messenger == true ? [.messenger] : []) }
 }
 
 /// Which webmail a profile uses.
@@ -29,7 +32,8 @@ enum Provider: String, Codable, CaseIterable {
     }
 
     func host(_ s: Service) -> String {
-        self == .google ? s.host : (s == .calendar ? "calendar.hostinger.com" : "mail.hostinger.com")
+        if self == .google || s == .messenger { return s.host }
+        return s == .calendar ? "calendar.hostinger.com" : "mail.hostinger.com"
     }
 
     func home(_ s: Service) -> URL {
@@ -45,10 +49,12 @@ enum Provider: String, Codable, CaseIterable {
 }
 
 enum Service: Int {
-    case mail, calendar, messages
-    var host: String { ["mail.google.com", "calendar.google.com", "messages.google.com"][rawValue] }
-    var label: String { ["Mail", "Calendar", "Messages"][rawValue] }
-    var symbol: String { ["envelope.fill", "calendar", "message.fill"][rawValue] }
+    case mail, calendar, messages, messenger
+    var host: String { ["mail.google.com", "calendar.google.com", "messages.google.com", "www.messenger.com"][rawValue] }
+    var label: String { ["Mail", "Calendar", "Messages", "Messenger"][rawValue] }
+    var symbol: String { ["envelope.fill", "calendar", "message.fill", "bolt.horizontal.circle.fill"][rawValue] }
+    /// Chat services sit in the sidebar as entries of their own, not under a profile.
+    var standalone: Bool { self == .messages || self == .messenger }
 }
 
 final class Tab: WKWebView {
@@ -58,6 +64,18 @@ final class Tab: WKWebView {
     var lastActive = Date()  // when it was last on screen; idle views get closed
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
+    /// Hosts that stay inside this view; links to anything else open in Chrome.
+    var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
+    /// Whether a link stays in this view. Messenger also keeps Facebook's own sign-in and
+    /// identity-check pages, which only work in the session that is signing in; any
+    /// other Facebook link (a shared post, say) still opens in Chrome.
+    func keeps(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        if hosts.contains(host) { return true }
+        guard service == .messenger, url.scheme == "https", ["www.facebook.com", "m.facebook.com", "facebook.com"].contains(host) else { return false }
+        return ["/checkpoint", "/login", "/two_step_verification", "/two_factor", "/recover", "/auth_platform"]
+            .contains { url.path == $0 || url.path.hasPrefix($0 + "/") || url.path.hasPrefix($0 + ".") }
+    }
 }
 
 /// A hidden, short-lived web view that loads one profile's Gmail unread feed.
@@ -149,8 +167,8 @@ let pageScript = """
 
   // Web notifications don't exist in an embedded web view; forward them to the app.
   var isGoogle = host === 'mail.google.com' || host === 'calendar.google.com';
-  var isTexts = host === 'messages.google.com';
-  if (!isGoogle && !isTexts && host !== 'mail.hostinger.com' && host !== 'calendar.hostinger.com') return;
+  var isTexts = host === 'messages.google.com', isChat = isTexts || host === 'www.messenger.com';
+  if (!isGoogle && !isChat && host !== 'mail.hostinger.com' && host !== 'calendar.hostinger.com') return;
   var post = function (m) { try { window.webkit.messageHandlers.mailcal.postMessage(m); } catch (e) {} };
   // Report the signed-in account's photo so the app can show it in the sidebar.
   // Google draws it as a plain <img>, an SVG <image> (accounts with a coloured ring),
@@ -197,7 +215,7 @@ let pageScript = """
     }
     return '';
   }
-  if (window.top === window && isTexts) {
+  if (window.top === window && isChat) {
     // Count conversations the page marks unread, and tell the app when that changes.
     var lastTexts = -1, iconSent = false;
     var reportIcon = function () {
@@ -210,6 +228,7 @@ let pageScript = """
     };
     setInterval(function () {
       if (!iconSent) reportIcon();
+      if (!isTexts) return;
       var items = document.querySelectorAll('mws-conversation-list-item'), n = 0;
       for (var i = 0; i < items.length; i++) {
         if (items[i].querySelector('a[data-e2e-is-unread="true"]')) n++;
@@ -217,7 +236,7 @@ let pageScript = """
       if (items.length && n !== lastTexts) { lastTexts = n; post({ type: 'texts', id: 'texts', count: n }); }
     }, 3000);
   }
-  if (window.top === window && !isTexts) {
+  if (window.top === window && !isChat) {
     var looks = 0;
     var lookForPhoto = function () {
       var url = '';
@@ -388,9 +407,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let railScroll = NSScrollView()  // lets the sidebar scroll when there are many profiles
 
     var unreadCounts: [UUID: Int] = [:]
-    var textCounts: [UUID: Int] = [:]         // unread text conversations, per profile
-    var textsIcon = NSImage(contentsOf: avatarFolder.appendingPathComponent("messages-icon"))
-    var textsIconAsked = false
+    var textCounts: [String: Int] = [:]       // unread conversations per chat view, by view key
+    var chatIcons: [Service: NSImage] = {
+        var found: [Service: NSImage] = [:]
+        for s in [Service.messages, .messenger] {
+            found[s] = NSImage(contentsOf: avatarFolder.appendingPathComponent("\(s.label.lowercased())-icon"))
+        }
+        return found
+    }()
+    var chatIconsAsked: Set<Service> = []
     /// Gmail's title counts only the Primary tab when an inbox has category tabs, and so
     /// does the feed check by default. Profiles whose inbox proved to count everything
     /// are listed here; `calibrating` holds a count seen in the page to compare against.
@@ -719,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         view.addItem(item("Mail", #selector(pickService(_:)), "1", tag: 0))
         view.addItem(item("Calendar", #selector(pickService(_:)), "2", tag: 1))
         view.addItem(item("Messages", #selector(pickService(_:)), "3", tag: 2))
+        view.addItem(item("Messenger", #selector(pickService(_:)), "4", tag: 3))
         view.addItem(.separator())
         view.addItem(item("Reload", #selector(reload), "r"))
         view.addItem(item("Back", #selector(back), "["))
@@ -786,7 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         var y = max(chrome, 28) + 8
         sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
             for (i, p) in profiles.enumerated() {
-                let selected = i == current && service != .messages
+                let selected = i == current && !service.standalone
                 if selected {
                     // One persistent card that glides to the selected profile.
                     let target = NSRect(x: 6, y: y, width: w - 12, height: 100)
@@ -861,9 +887,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 y += 106
             }
             // Text messages get an entry of their own, with their own count.
-            let texting = profiles.enumerated().filter { $0.element.hasTexts }
-            for (i, p) in texting {
-                let selected = i == current && service == .messages
+            let chatting = profiles.enumerated().flatMap { entry in entry.element.chats.map { (entry.offset, entry.element, $0) } }
+            for (i, p, chat) in chatting {
+                let selected = i == current && service == chat
+                let shared = chatting.filter { $0.2 == chat }.count > 1
                 if selected {
                     let target = NSRect(x: 6, y: y, width: w - 12, height: 70)
                     selectionCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
@@ -877,11 +904,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                         }
                     }
                 }
-                let title = texting.count > 1 ? "\(p.name) — Messages" : "Messages"
-                if let image = textsIcon ?? NSImage(systemSymbolName: Service.messages.symbol, accessibilityDescription: title) {
+                let title = shared ? "\(p.name) — \(chat.label)" : chat.label
+                if let image = chatIcons[chat] ?? NSImage(systemSymbolName: chat.symbol, accessibilityDescription: title) {
                     let bubble = NSButton(image: image, target: self, action: #selector(pickTab(_:)))
                     bubble.imageScaling = .scaleProportionallyUpOrDown
-                    bubble.tag = i * 4 + Service.messages.rawValue
+                    bubble.tag = i * 4 + chat.rawValue
                     bubble.isBordered = false
                     bubble.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
                     bubble.contentTintColor = .white
@@ -889,10 +916,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     bubble.toolTip = title
                     bubble.wantsLayer = true
                     bubble.layer?.cornerRadius = 18
-                    bubble.layer?.backgroundColor = textsIcon == nil ? NSColor.systemGreen.cgColor : nil
+                    bubble.layer?.backgroundColor = chatIcons[chat] != nil ? nil
+                        : (chat == .messages ? NSColor.systemGreen : NSColor.systemBlue).cgColor
                     rail.addSubview(bubble)
                 }
-                let name = NSTextField(labelWithString: texting.count > 1 ? p.name : "Messages")
+                let name = NSTextField(labelWithString: shared ? p.name : chat.label)
                 name.font = .systemFont(ofSize: 10, weight: selected ? .semibold : .medium)
                 name.textColor = selected ? .labelColor : .secondaryLabelColor
                 name.alignment = .center
@@ -900,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 name.frame = NSRect(x: 9, y: y + 50, width: w - 18, height: 14)
                 name.toolTip = title
                 rail.addSubview(name)
-                let count = textCounts[p.id] ?? 0
+                let count = textCounts[key(p, chat)] ?? 0
                 if count > 0 {
                     let badge = NSTextField(labelWithString: count > 999 ? "999+" : "\(count)")
                     badge.font = .systemFont(ofSize: 9.5, weight: .bold)
@@ -935,19 +963,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: Account photos
 
-    /// The Messages entry wears the page's own icon, fetched once from Google and cached
+    /// A chat entry wears its page's own icon, fetched once from that service and cached
     /// (so the artwork is never part of this project). No cookies are sent.
-    func fetchTextsIcon(_ string: String) {
-        guard textsIcon == nil, !textsIconAsked, let url = URL(string: string), url.scheme == "https",
-              let host = url.host?.lowercased(),
-              host == "messages.google.com" || host == "gstatic.com" || host.hasSuffix(".gstatic.com") else { return }
-        textsIconAsked = true
+    func fetchChatIcon(_ string: String, for chat: Service) {
+        guard chatIcons[chat] == nil, !chatIconsAsked.contains(chat), let url = URL(string: string), url.scheme == "https",
+              let host = url.host?.lowercased() else { return }
+        let trusted = chat == .messages ? ["gstatic.com"] : ["messenger.com", "fbcdn.net", "facebook.com"]
+        guard host == chat.host || trusted.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return }
+        chatIconsAsked.insert(chat)
         quietSession.dataTask(with: URLRequest(url: url)) { data, response, _ in
             guard (response as? HTTPURLResponse)?.statusCode == 200, let data, data.count <= 2_000_000,
                   let image = NSImage(data: data) else { return }
             DispatchQueue.main.async {
-                try? data.write(to: avatarFolder.appendingPathComponent("messages-icon"))
-                self.textsIcon = image
+                try? data.write(to: avatarFolder.appendingPathComponent("\(chat.label.lowercased())-icon"))
+                self.chatIcons[chat] = image
                 self.scheduleSidebar()
             }
         }.resume()
@@ -1037,10 +1066,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         serviceItem.submenu = services
         profilesMenu.addItem(serviceItem)
-        if profiles[current].kind == .google {
-            let texts = item("Show Messages for \(profiles[current].name)", #selector(toggleMessages))
-            texts.state = profiles[current].messages == true ? .on : .off
-            profilesMenu.addItem(texts)
+        for chat in [Service.messages, .messenger] where chat == .messenger || profiles[current].kind == .google {
+            let entry = item("Show \(chat.label) for \(profiles[current].name)", #selector(toggleChat(_:)), tag: chat.rawValue)
+            entry.state = profiles[current].chats.contains(chat) ? .on : .off
+            profilesMenu.addItem(entry)
         }
         profilesMenu.addItem(.separator())
         profilesMenu.addItem(item("Add Profile…", #selector(addProfile)))
@@ -1051,7 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func refreshUnread() {
         var total = 0
         for (i, p) in profiles.enumerated() {
-            total += unread(p) + (p.hasTexts ? textCounts[p.id] ?? 0 : 0)
+            total += unread(p) + p.chats.reduce(0) { $0 + (textCounts[key(p, $1)] ?? 0) }
             _ = i
         }
         scheduleSidebar()
@@ -1118,7 +1147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func show() {
         let p = profiles[current]
-        if service == .messages, !p.hasTexts { service = .mail }
+        if service.standalone, !p.chats.contains(service) { service = .mail }
         let active = tab(p, service)
         for t in tabs.values { t.isHidden = t !== active }
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
@@ -1149,7 +1178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard profiles.indices.contains(current) else { return }
         let p = profiles[current]
         var title = "\(p.name) — \(service.label)"
-        if let host = currentTab?.url?.host?.lowercased(), !p.kind.hosts.contains(host) { title += " — on \(host)" }
+        if let host = currentTab?.url?.host?.lowercased(), currentTab?.hosts.contains(host) == false { title += " — on \(host)" }
         window.title = title
     }
 
@@ -1353,14 +1382,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func titleChanged(_ tab: Tab) {
         // Gmail's inbox title looks like "Inbox (37) - you@example.com - Gmail". Other
         // views (a message, a search) carry no count, so keep the last known one.
-        if tab.service == .messages {
-            // Messages leads its title with the count, as in "(2) Messages for web".
-            guard tab.url?.host?.lowercased() == Service.messages.host, let title = tab.title, !title.isEmpty else { return }
-            if let match = title.firstMatch(of: #/^\((\d+)\)/#), let n = Int(match.1) {
-                textCounts[tab.profileID] = min(n, maxUnread)
-                refreshUnread()
+        if tab.service.standalone {
+            // Messenger leads its title with the count, as in "(2) Messenger", and now and
+            // then swaps in "Someone messaged you", which says nothing about the count.
+            // Messages is counted from the page itself, so its title is only a bonus.
+            guard tab.url?.host?.lowercased() == tab.service.host, let title = tab.title, !title.isEmpty else { return }
+            let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
+            if let match = title.firstMatch(of: #/^\((\d+)\+?\)/#), let n = Int(match.1) {
+                textCounts[k] = min(n, maxUnread)
+            } else if tab.service == .messenger, title.hasPrefix("Messenger") {
+                textCounts[k] = 0
+            } else {
+                return
             }
-            return
+            return refreshUnread()
         }
         guard tab.service == .mail, let title = tab.title,
               tab.url?.host?.lowercased() == tab.provider.host(.mail) else { return }
@@ -1393,12 +1428,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // background checking is on: Hostinger always, Gmail only if its feed is unavailable.
             if t.service == .mail, backgroundCheck, t.provider != .google || feedUnsupported.contains(t.profileID) { continue }
             // Texts can only announce themselves from an open page.
-            if t.service == .messages, backgroundCheck { continue }
+            if t.service.standalone, backgroundCheck { continue }
             close(t, key: k)
         }
         guard backgroundCheck else { return }
         // Texts are only counted and announced by an open page, so keep one loaded.
-        for p in profiles where p.hasTexts && opened.contains(p.id.uuidString) { _ = tab(p, .messages) }
+        for p in profiles where opened.contains(p.id.uuidString) { for chat in p.chats { _ = tab(p, chat) } }
         // Only profiles you have opened yourself are checked: one imported from Chrome
         // and never used causes no requests at all. A profile found signed out is left
         // alone until you open it again.
@@ -1510,7 +1545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func pickProfileButton(_ sender: NSButton) {
         guard sender.tag < profiles.count else { return }
         current = sender.tag
-        if service == .messages { service = .mail }  // Messages is its own entry, not a profile's view
+        if service.standalone { service = .mail }  // chats are their own entries, not a profile's view
         show()
     }
 
@@ -1521,19 +1556,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         show()
     }
     @objc func pickService(_ sender: NSMenuItem) {
-        guard let s = Service(rawValue: sender.tag), s != .messages || profiles[current].hasTexts else { return NSSound.beep() }
+        guard let s = Service(rawValue: sender.tag), !s.standalone || profiles[current].chats.contains(s) else { return NSSound.beep() }
         service = s
         show()
     }
-    @objc func toggleMessages() {
-        let on = profiles[current].messages != true
-        profiles[current].messages = on
+    @objc func toggleChat(_ sender: NSMenuItem) {
+        guard let chat = Service(rawValue: sender.tag), chat.standalone else { return }
+        let on = !profiles[current].chats.contains(chat)
+        if chat == .messages { profiles[current].messages = on } else { profiles[current].messenger = on }
         if !on {
-            let k = key(profiles[current], .messages)
+            let k = key(profiles[current], chat)
             if let t = tabs[k] { close(t, key: k) }
-            textCounts[profiles[current].id] = nil
+            textCounts[k] = nil
         } else {
-            service = .messages
+            service = chat
         }
         show()
         refreshUnread()
@@ -1541,7 +1577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func pickProfile(_ sender: NSMenuItem) {
         guard profiles.indices.contains(sender.tag) else { return }
         current = sender.tag
-        if service == .messages { service = .mail }  // Messages is its own entry, not a profile's view
+        if service.standalone { service = .mail }  // chats are their own entries, not a profile's view
         show()
     }
     @objc func reload() { currentTab?.reload() }
@@ -1614,7 +1650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     /// Closes a profile's views (its sign-in stays stored).
     func dropTabs(_ p: Profile) {
-        for s in [Service.mail, .calendar, .messages] {
+        for s in [Service.mail, .calendar, .messages, .messenger] {
             let k = key(p, s)
             if let t = tabs[k] { close(t, key: k) }
         }
@@ -1629,7 +1665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         UserDefaults.standard.set(avatarURLs, forKey: "avatarURLs")
         try? FileManager.default.removeItem(at: avatarFolder.appendingPathComponent(p.id.uuidString))
         unreadCounts[p.id] = nil
-        textCounts[p.id] = nil
+        for chat in [Service.messages, .messenger] { textCounts[key(p, chat)] = nil }
         feedSeen[p.id] = nil
         feedUnsupported.remove(p.id)
         feedStrikes[p.id] = nil
@@ -1795,18 +1831,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // Only the mail and calendar pages themselves may talk to the app: not sign-in
         // pages, embedded third-party frames, or wherever a redirect happens to land.
         let origin = message.frameInfo.securityOrigin
-        let allowed = [Service.mail, .calendar, .messages].map { tab.provider.host($0) }
+        let allowed = tab.service.standalone ? [tab.service.host] : [Service.mail, .calendar].map { tab.provider.host($0) }
         guard origin.protocol == "https", origin.port == 0 || origin.port == 443, allowed.contains(origin.host),
               let page = tab.url?.host?.lowercased(), allowed.contains(page) else { return }
         if type == "icon" {
-            if message.frameInfo.isMainFrame, tab.service == .messages, origin.host == Service.messages.host,
-               let url = body["url"] as? String { fetchTextsIcon(url) }
+            if message.frameInfo.isMainFrame, tab.service.standalone,
+               let url = body["url"] as? String { fetchChatIcon(url, for: tab.service) }
             return
         }
         if type == "texts" {
             if message.frameInfo.isMainFrame, tab.service == .messages, origin.host == Service.messages.host,
                let count = body["count"] as? Int {
-                textCounts[tab.profileID] = max(0, min(count, maxUnread))
+                textCounts["\(tab.profileID.uuidString)/\(tab.service.rawValue)"] = max(0, min(count, maxUnread))
                 refreshUnread()
             }
             return
@@ -1932,7 +1968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func route(_ url: URL, from tab: Tab) {
-        guard let host = url.host, tab.provider.hosts.contains(host) else { return openInChrome(url, from: tab) }
+        guard tab.keeps(url) else { return openInChrome(url, from: tab) }
         let target = tab.provider.service(for: url)
         if let target, target != tab.service, let p = profiles.first(where: { $0.id == tab.profileID }) {
             current = profiles.firstIndex { $0.id == p.id } ?? current
@@ -1970,7 +2006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if action.targetFrame == nil {  // link or script asked for a new window
             if web {
                 // Staying inside the app needs no permission; leaving it does.
-                let staysInside = tab.provider.hosts.contains(url.host?.lowercased() ?? "")
+                let staysInside = tab.keeps(url)
                 if staysInside || mayActOutside(tab, clicked: clicked) { route(url, from: tab) }
             }
             return decisionHandler(.cancel)
@@ -1986,7 +2022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         // Only clicked links leave the app; redirects (e.g. company single sign-on) stay inside.
         if clicked {
-            if !tab.provider.hosts.contains(url.host?.lowercased() ?? "") {
+            if !tab.keeps(url) {
                 if mayActOutside(tab, clicked: true) { openInChrome(url, from: tab) }
                 return decisionHandler(.cancel)
             }
