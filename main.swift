@@ -1,0 +1,1955 @@
+import AppKit
+import WebKit
+import UserNotifications
+
+// MailCal: a minimal shell around Gmail and Google Calendar.
+// One isolated login per profile; anything outside mail/calendar opens in Chrome.
+
+struct Profile: Codable {
+    var id: UUID
+    var name: String
+    var chromeDir: String?  // Chrome profile directory, e.g. "Default" or "Profile 1"
+    var provider: Provider?  // nil means Google, so profiles saved before this existed still load
+    var kind: Provider { provider ?? .google }
+}
+
+/// Which webmail a profile uses.
+enum Provider: String, Codable, CaseIterable {
+    case google, hostinger
+
+    var label: String { self == .google ? "Gmail" : "Hostinger" }
+
+    /// Hosts that stay inside the app; links to anything else open in Chrome.
+    var hosts: Set<String> {
+        self == .google ? ["mail.google.com", "calendar.google.com", "accounts.google.com"]
+                        : ["mail.hostinger.com", "calendar.hostinger.com", "auth.hostinger.com"]
+    }
+
+    func host(_ s: Service) -> String {
+        self == .google ? s.host : (s == .mail ? "mail.hostinger.com" : "calendar.hostinger.com")
+    }
+
+    func home(_ s: Service) -> URL { URL(string: "https://\(host(s))/")! }
+
+    /// The view a URL belongs to, so a calendar link clicked in mail switches views.
+    func service(for url: URL) -> Service? {
+        url.host == host(.mail) ? .mail : url.host == host(.calendar) ? .calendar : nil
+    }
+}
+
+enum Service: Int {
+    case mail, calendar
+    var host: String { self == .mail ? "mail.google.com" : "calendar.google.com" }
+    var home: URL { URL(string: "https://\(host)/")! }
+    var label: String { self == .mail ? "Mail" : "Calendar" }
+}
+
+final class Tab: WKWebView {
+    var profileID = UUID()
+    var service = Service.mail
+    var provider = Provider.google
+    var lastActive = Date()  // when it was last on screen; idle views get closed
+    var revealed = false  // has painted something worth showing
+    var failure: String?  // why the last load failed, if it did
+}
+
+/// A hidden, short-lived web view that loads one profile's Gmail unread feed.
+final class FeedView: WKWebView {
+    var profileID = UUID()
+}
+
+/// A borderless icon button that shows a soft highlight under the pointer.
+final class HoverButton: NSButton {
+    var isOn = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func mouseDown(with event: NSEvent) {  // dim while pressed
+        alphaValue = 0.55
+        super.mouseDown(with: event)
+        alphaValue = 1
+    }
+
+    override func mouseEntered(with event: NSEvent) { hover(true) }
+    override func mouseExited(with event: NSEvent) { hover(false) }
+
+    private func hover(_ on: Bool) {
+        guard !isOn else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = on ? NSColor.labelColor.withAlphaComponent(0.1).cgColor : nil
+        }
+    }
+}
+
+extension NSToolbarItem.Identifier {
+    static let navigation = NSToolbarItem.Identifier("navigation")
+    static let reload = NSToolbarItem.Identifier("reload")
+}
+
+func chromeProfiles() -> [(dir: String, name: String)] {
+    let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Google/Chrome/Local State")
+    guard let data = try? Data(contentsOf: url),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let profile = json["profile"] as? [String: Any],
+          let cache = profile["info_cache"] as? [String: Any] else { return [] }
+    return cache.compactMap { key, value in
+        ((value as? [String: Any])?["name"] as? String).map { (dir: key, name: $0) }
+    }.sorted { $0.dir < $1.dir }
+}
+
+// Runs in every frame before the page's own scripts.
+let pageScript = """
+(function () {
+  var host = location.host;
+
+  // Passkeys can't work in an embedded web view, so report them as unavailable and
+  // Google's sign-in falls back to password + 2-step verification.
+  if (host === 'accounts.google.com') {
+    try { Object.defineProperty(window, 'PublicKeyCredential', { value: undefined, configurable: true }); } catch (e) {}
+    return;
+  }
+
+  // Dismiss Google's "Choose Chrome" advert by pressing its own "Don't switch" button.
+  // To be sure nothing sent to you can get itself clicked, the button must not be a
+  // link, must sit outside any message or event content, and must belong to a small
+  // panel that mentions Chrome.
+  if (host === 'mail.google.com' || host === 'calendar.google.com' || host === 'ogs.google.com') {
+    var tries = 0;
+    var timer = setInterval(function () {
+      if (++tries > 90) { clearInterval(timer); return; }
+      var buttons = document.querySelectorAll('button, [role=button]');
+      for (var i = 0; i < buttons.length; i++) {
+        var b = buttons[i];
+        if (!/^Don.t switch$/.test((b.textContent || '').trim())) continue;
+        if (b.closest('a, [role="main"], [role="article"], [role="listitem"], [contenteditable], .a3s')) continue;
+        var panel = b.parentElement, promo = false;
+        for (var up = 0; panel && up < 6 && !promo; up++, panel = panel.parentElement) {
+          var text = panel.textContent || '';
+          promo = text.length < 400 && /Chrome/.test(text);
+        }
+        if (!promo) continue;
+        b.click();
+        clearInterval(timer);
+        return;
+      }
+    }, 1000);
+  }
+
+  // Web notifications don't exist in an embedded web view; forward them to the app.
+  var isGoogle = host === 'mail.google.com' || host === 'calendar.google.com';
+  if (!isGoogle && host !== 'mail.hostinger.com' && host !== 'calendar.hostinger.com') return;
+  var post = function (m) { try { window.webkit.messageHandlers.mailcal.postMessage(m); } catch (e) {} };
+  // Report the signed-in account's photo so the app can show it in the sidebar.
+  // Google draws it as a plain <img>, an SVG <image> (accounts with a coloured ring),
+  // or a CSS background, depending on the account.
+  function accountPhoto() {
+    if (!isGoogle) {
+      // Hostinger shows the mailbox's Gravatar in its toolbar; use it once it has loaded
+      // (it stays broken, and is skipped, for an address with no Gravatar).
+      // Only the small picture in the page's top toolbar counts, never an image
+      // inside a message someone sent.
+      var pics = document.querySelectorAll('img[src*="gravatar.com/avatar/"]');
+      for (var g = 0; g < pics.length; g++) {
+        var r = pics[g].getBoundingClientRect();
+        if (pics[g].naturalWidth > 0 && r.top >= 0 && r.top < 90 && r.width <= 48 && r.left > innerWidth / 2) return pics[g].src;
+      }
+      return '';
+    }
+    // Some accounts also carry a decorative ring image from gstatic.com in the same
+    // link, so only accept images from the hosts Google serves account photos from.
+    var isPhoto = function (u) {
+      try {
+        var h = new URL(u).hostname;
+        return u.indexOf('https://') === 0 && (h === 'lh3.google.com' || /(^|[.])googleusercontent[.]com$/.test(h));
+      } catch (e) { return false; }
+    };
+    var candidates = [];
+    var link = document.querySelector('a[href*="SignOutOptions"], a[aria-label^="Google Account"]');
+    if (link) {
+      link.querySelectorAll('img[src], image').forEach(function (el) {
+        candidates.push(el.getAttribute('src') || el.getAttribute('href') || el.getAttribute('xlink:href') || '');
+      });
+      [link].concat(Array.prototype.slice.call(link.querySelectorAll('*'))).forEach(function (el) {
+        var m = /url\\(["']?([^"')]+)/.exec(getComputedStyle(el).backgroundImage || '');
+        if (m) candidates.push(m[1]);
+      });
+    }
+    var legacy = document.querySelector('img.gbii');
+    if (legacy) candidates.push(legacy.getAttribute('src') || '');
+    for (var i = 0; i < candidates.length; i++) {
+      try {
+        var full = new URL(candidates[i], location.href).href;
+        if (isPhoto(full)) return full;
+      } catch (e) {}
+    }
+    return '';
+  }
+  if (window.top === window) {
+    var looks = 0;
+    var lookForPhoto = function () {
+      var url = '';
+      try { url = accountPhoto(); } catch (e) {}
+      if (url) { post({ type: 'avatar', id: 'avatar', url: url }); return; }
+      // Check often at first, then keep checking slowly in case you sign in later.
+      setTimeout(lookForPhoto, ++looks < 60 ? 2000 : 30000);
+    };
+    setTimeout(lookForPhoto, 2000);
+  }
+
+  var seq = 0, live = {}, order = [];
+  function N(title, o) {
+    if (!(this instanceof N)) throw new TypeError("Failed to construct 'Notification'");
+    o = o || {};
+    this.title = String(title);
+    this.body = o.body ? String(o.body) : '';
+    this.tag = o.tag || '';
+    this.data = o.data;
+    this.icon = o.icon || '';
+    this.onclick = this.onclose = this.onshow = this.onerror = null;
+    this._l = {};
+    this._id = 'n' + (++seq) + '.' + Date.now();
+    live[this._id] = this;
+    order.push(this._id);
+    if (order.length > 50) delete live[order.shift()];  // don't hold on to old ones forever
+    post({ type: 'notify', id: this._id, title: this.title, body: this.body });
+    var self = this;
+    setTimeout(function () { self._fire('show'); }, 0);
+  }
+  N.prototype._fire = function (type) {
+    var e = new Event(type), self = this;
+    try { Object.defineProperty(e, 'target', { value: this }); } catch (_) {}
+    var h = this['on' + type];
+    if (typeof h === 'function') { try { h.call(this, e); } catch (_) {} }
+    (this._l[type] || []).slice().forEach(function (f) { try { f.call(self, e); } catch (_) {} });
+  };
+  N.prototype.addEventListener = function (t, f) { (this._l[t] = this._l[t] || []).push(f); };
+  N.prototype.removeEventListener = function (t, f) {
+    this._l[t] = (this._l[t] || []).filter(function (g) { return g !== f; });
+  };
+  N.prototype.close = function () {
+    if (!live[this._id]) return;
+    delete live[this._id];
+    post({ type: 'close', id: this._id });
+    this._fire('close');
+  };
+  N.permission = 'granted';
+  N.requestPermission = function (cb) {
+    if (typeof cb === 'function') cb('granted');
+    return Promise.resolve('granted');
+  };
+  try { Object.defineProperty(window, 'Notification', { value: N, writable: true, configurable: true }); }
+  catch (e) { window.Notification = N; }
+  window.__mailcalClick = function (id) { var n = live[id]; if (n) { n._fire('click'); delete live[id]; } };
+  try {
+    var query = navigator.permissions && navigator.permissions.query;
+    if (query) {
+      navigator.permissions.query = function (d) {
+        if (d && d.name === 'notifications') {
+          return Promise.resolve({ state: 'granted', onchange: null,
+            addEventListener: function () {}, removeEventListener: function () {} });
+        }
+        return query.call(navigator.permissions, d);
+      };
+    }
+  } catch (e) {}
+})();
+"""
+
+/// Refuses every redirect, so a request that carries a profile's cookies can never be
+/// bounced to a different address than the one it was checked against.
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// The one session the app itself makes requests with (account photos). It keeps no
+/// cookies or cache of its own.
+let quietSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpCookieStorage = nil
+    config.httpShouldSetCookies = false
+    config.urlCache = nil
+    return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+}()
+
+/// The cookies a browser would send to `url`: matching host, path and expiry.
+func cookies(_ all: [HTTPCookie], for url: URL) -> [HTTPCookie] {
+    guard url.scheme == "https", let host = url.host?.lowercased() else { return [] }
+    let path = url.path.isEmpty ? "/" : url.path
+    return all.filter { cookie in
+        let domain = cookie.domain.lowercased()
+        let hostMatches = domain.hasPrefix(".")
+            ? (host == String(domain.dropFirst()) || host.hasSuffix(domain))
+            : host == domain  // a host-only cookie goes to exactly that host
+        let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
+        let pathMatches = path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/")
+        let alive = cookie.expiresDate.map { $0 > Date() } ?? true
+        return hostMatches && pathMatches && alive
+    }
+}
+
+/// A download's suggested name, made safe to show and save: no folders, no leading
+/// dots, and none of the invisible characters that can disguise a file's real extension.
+func safeFilename(_ suggested: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    for scalar in (suggested as NSString).lastPathComponent.unicodeScalars {
+        let category = scalar.properties.generalCategory
+        if category != .control && category != .format { scalars.append(scalar) }
+    }
+    var name = String(scalars).trimmingCharacters(in: .whitespaces)
+    while name.hasPrefix(".") { name.removeFirst() }
+    return name.isEmpty ? "download" : name
+}
+
+/// The text inside the first `<tag>…</tag>` in a piece of XML, with entities decoded.
+func xmlText(_ tag: String, in xml: String) -> String? {
+    guard let open = xml.range(of: "<\(tag)>"),
+          let close = xml.range(of: "</\(tag)>", range: open.upperBound..<xml.endIndex) else { return nil }
+    var text = String(xml[open.upperBound..<close.lowerBound])
+    for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&amp;", "&")] {
+        text = text.replacingOccurrences(of: entity, with: character)
+    }
+    return text
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// Crops whatever `draw` paints into a circle.
+func circled(_ draw: @escaping (NSRect) -> Void) -> NSImage {
+    NSImage(size: NSSize(width: 80, height: 80), flipped: false) { rect in
+        NSBezierPath(ovalIn: rect).addClip()
+        draw(rect)
+        return true
+    }
+}
+
+let avatarFolder: URL = {
+    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MailCal/avatars")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}()
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
+                         WKScriptMessageHandler, UNUserNotificationCenterDelegate, NSSearchFieldDelegate,
+                         NSToolbarDelegate {
+    var window: NSWindow!
+    let container = NSView()
+    let sidebar = NSVisualEffectView()
+    let rail = FlippedView()
+    let sidebarWidth: CGFloat = 78
+    let placeholder = NSStackView()
+    let spinner = NSProgressIndicator()
+    let statusLabel = NSTextField(labelWithString: "")
+    let retryButton = NSButton(title: "Try Again", target: nil, action: nil)
+    let progressBar = NSView()
+    let divider = NSView()
+    let headerTint = NSView()     // sits behind the toolbar, coloured to match the page
+    let selectionCard = NSView()  // slides between profiles in the sidebar
+    let findBar = NSView()
+    let findGlass = NSVisualEffectView()
+    let railScroll = NSScrollView()  // lets the sidebar scroll when there are many profiles
+
+    var unreadCounts: [UUID: Int] = [:]
+    var feedSeen: [UUID: Set<String>] = [:]   // Gmail feed entries already known, per profile
+    var feedUnsupported: Set<UUID> = []       // profiles whose Gmail offers no unread feed
+    var signedOut: Set<UUID> = []             // profiles the feed found signed out; left alone until opened
+    var opened: Set<String> = []              // profiles you have opened at least once (saved)
+    var feedViews: [UUID: FeedView] = [:]     // feed checks in flight
+    let idleLimit: TimeInterval = 15 * 60     // a view unseen for this long is closed
+    var housekeeping: Timer?
+    var lastInput = Date.distantPast          // your last click or keypress in the page area
+    var lastOutside = Date.distantPast        // when a page was last allowed to reach outside the app
+    let maxUnread = 99_999                    // counts read from pages are capped, so sums can't overflow
+    var hiddenSince: Date?                    // when the window was last found closed or minimised
+    var feedStrikes: [UUID: Int] = [:]        // consecutive unreadable feed answers, per profile
+    var inputMonitor: Any?
+    var pendingDownloads: [ObjectIdentifier: (temp: URL, final: URL, replacing: Bool)] = [:]
+    weak var lastShown: Tab?
+    var appearanceObserver: NSKeyValueObservation?
+    var sidebarPending = false
+    var avatars: [UUID: NSImage] = [:]
+    var avatarURLs: [String: String] = [:]
+    let profilesMenu = NSMenu(title: "Profiles")
+    let findField = NSSearchField()
+
+    var profiles: [Profile] = []
+    var current = 0
+    var service = Service.mail
+    var zoom: CGFloat = 1
+    var tabs: [String: Tab] = [:]
+    var observers: [String: NSKeyValueObservation] = [:]
+    var notificationFrames: [String: WKFrameInfo] = [:]
+    var pendingMailto: URL?
+
+    var backgroundCheck: Bool {
+        get { UserDefaults.standard.object(forKey: "background") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "background") }
+    }
+
+    // MARK: Launch
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        loadState()
+        buildWindow()
+        applyAppearance()
+        appearanceObserver = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.applyAppearance() }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) {
+            [weak self] _ in self?.scheduleSidebar()
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) {
+            [weak self] _ in
+            // Its view may have been closed while the window was minimised or closed.
+            if let self, self.currentTab == nil { self.show() }
+        }
+        // Remember when you last clicked or typed, so pages can only open things in
+        // Chrome or start an email as a result of something you just did.
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown]) {
+            [weak self] event in
+            // Count only input aimed at the page itself, not the sidebar or toolbar.
+            if let self, event.window === self.window,
+               event.type == .keyDown || self.container.frame.contains(event.locationInWindow) {
+                self.lastInput = Date()
+            }
+            return event
+        }
+        // Finish deleting the stored sign-in of any profile removed earlier.
+        for pending in UserDefaults.standard.stringArray(forKey: "pendingStoreDeletions") ?? [] {
+            if let id = UUID(uuidString: pending), !profiles.contains(where: { $0.id == id }) { deleteStore(id) }
+        }
+        housekeeping = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(housekeep),
+                                            userInfo: nil, repeats: true)
+        buildMenu()
+        refreshProfileUI()
+        show()
+        NSApp.activate(ignoringOtherApps: true)
+        if let url = pendingMailto {
+            pendingMailto = nil
+            compose(url)
+        }
+        housekeep()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        if currentTab == nil { show() }  // its view was closed while the window was away
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "mailto" { compose(url) }
+    }
+
+    // MARK: State
+
+    func loadState() {
+        let d = UserDefaults.standard
+        if let data = d.data(forKey: "profiles"), let saved = try? JSONDecoder().decode([Profile].self, from: data), !saved.isEmpty {
+            profiles = saved
+        } else {
+            // First run: mirror the Chrome profiles so links land in the matching one.
+            profiles = chromeProfiles().map { Profile(id: UUID(), name: $0.name, chromeDir: $0.dir) }
+            if profiles.isEmpty { profiles = [Profile(id: UUID(), name: "Personal", chromeDir: nil)] }
+        }
+        current = min(max(d.integer(forKey: "current"), 0), profiles.count - 1)
+        service = Service(rawValue: d.integer(forKey: "service")) ?? .mail
+        let z = d.double(forKey: "zoom")
+        zoom = z > 0 ? z : 1
+        loadAvatars()
+        if let saved = d.stringArray(forKey: "opened") {
+            opened = Set(saved)
+        } else {
+            // Upgrading from a version that didn't track this: a cached account photo
+            // means the profile has been opened and signed in before.
+            opened = Set(profiles.filter { avatars[$0.id] != nil }.map(\.id.uuidString))
+            d.set(Array(opened), forKey: "opened")
+        }
+    }
+
+    func saveState() {
+        let d = UserDefaults.standard
+        d.set(try? JSONEncoder().encode(profiles), forKey: "profiles")
+        d.set(current, forKey: "current")
+        d.set(service.rawValue, forKey: "service")
+        d.set(Double(zoom), forKey: "zoom")
+    }
+
+    // MARK: Window and menus
+
+    func buildWindow() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 820),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setFrameAutosaveName("MailCalMain")
+        window.minSize = NSSize(width: 720, height: 460)
+
+        // A compact unified toolbar, with the sidebar running the full height beneath it.
+        let toolbar = NSToolbar(identifier: "MailCalToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+
+        let root = NSView()
+        window.contentView = root
+        sidebar.material = .sidebar
+        sidebar.blendingMode = .behindWindow
+        divider.wantsLayer = true  // a plain view: a separator NSBox would dictate the window's height
+        headerTint.wantsLayer = true
+        for view in [sidebar, divider, headerTint, container] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+        }
+        railScroll.drawsBackground = false
+        railScroll.hasVerticalScroller = false
+        railScroll.automaticallyAdjustsContentInsets = false
+        railScroll.documentView = rail
+        railScroll.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(railScroll)
+        container.wantsLayer = true
+
+        // Shown behind a page until it has something to display, or if it fails to load.
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        statusLabel.font = .systemFont(ofSize: 13)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.maximumNumberOfLines = 3
+        retryButton.bezelStyle = .rounded
+        retryButton.target = self
+        retryButton.action = #selector(retry)
+        placeholder.orientation = .vertical
+        placeholder.alignment = .centerX
+        placeholder.spacing = 12
+        [spinner, statusLabel, retryButton].forEach(placeholder.addArrangedSubview)
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(placeholder)
+
+        progressBar.wantsLayer = true
+        progressBar.isHidden = true
+        progressBar.autoresizingMask = [.minYMargin]
+        container.addSubview(progressBar)
+
+        var constraints = [
+            sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            sidebar.topAnchor.constraint(equalTo: root.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            sidebar.widthAnchor.constraint(equalToConstant: sidebarWidth),
+            railScroll.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
+            railScroll.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            railScroll.topAnchor.constraint(equalTo: sidebar.topAnchor),
+            railScroll.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            divider.topAnchor.constraint(equalTo: root.topAnchor),
+            divider.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            container.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            container.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            container.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            headerTint.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            headerTint.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            headerTint.topAnchor.constraint(equalTo: root.topAnchor),
+            headerTint.bottomAnchor.constraint(equalTo: container.topAnchor),
+            placeholder.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            placeholder.widthAnchor.constraint(lessThanOrEqualToConstant: 420),
+        ]
+        // Web content starts below the toolbar; only the sidebar runs under it.
+        if let guide = window.contentLayoutGuide as? NSLayoutGuide {
+            constraints.append(container.topAnchor.constraint(equalTo: guide.topAnchor))
+        } else {
+            constraints.append(container.topAnchor.constraint(equalTo: root.topAnchor, constant: 38))
+        }
+        NSLayoutConstraint.activate(constraints)
+        root.layoutSubtreeIfNeeded()
+
+        findField.placeholderString = "Find on page"
+        findField.sendsWholeSearchString = true
+        findField.target = self
+        findField.action = #selector(findNext)
+        findField.delegate = self
+
+        // Find on page: a rounded, translucent bar that floats over the page's top-right corner.
+        let barSize = NSSize(width: 332, height: 40)
+        findGlass.frame = NSRect(origin: .zero, size: barSize)
+        findGlass.material = .popover
+        findGlass.blendingMode = .withinWindow
+        findGlass.state = .active
+        findGlass.wantsLayer = true
+        findGlass.layer?.cornerRadius = 10
+        findGlass.layer?.cornerCurve = .continuous
+        findGlass.layer?.masksToBounds = true
+        findGlass.layer?.borderWidth = 0.5
+        findField.frame = NSRect(x: 8, y: 7, width: 204, height: 26)
+        findGlass.addSubview(findField)
+        for (index, spec) in [("chevron.up", #selector(findPrevious), "Previous match"),
+                              ("chevron.down", #selector(findNext), "Next match")].enumerated() {
+            guard let image = NSImage(systemSymbolName: spec.0, accessibilityDescription: spec.2) else { continue }
+            let step = HoverButton(image: image, target: self, action: spec.1)
+            step.isBordered = false
+            step.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            step.contentTintColor = .secondaryLabelColor
+            step.frame = NSRect(x: 218 + CGFloat(index) * 30, y: 8, width: 26, height: 24)
+            step.toolTip = spec.2
+            step.wantsLayer = true
+            step.layer?.cornerRadius = 6
+            findGlass.addSubview(step)
+        }
+        let done = NSButton(title: "Done", target: self, action: #selector(closeFind))
+        done.isBordered = false
+        done.font = .systemFont(ofSize: 12, weight: .medium)
+        done.contentTintColor = .controlAccentColor
+        done.frame = NSRect(x: 280, y: 8, width: 46, height: 24)
+        findGlass.addSubview(done)
+
+        let shadow = NSShadow()
+        shadow.shadowBlurRadius = 14
+        shadow.shadowOffset = NSSize(width: 0, height: -4)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        findBar.frame = NSRect(origin: .zero, size: barSize)
+        findBar.wantsLayer = true
+        findBar.shadow = shadow
+        findBar.addSubview(findGlass)
+        findBar.isHidden = true
+        findBar.autoresizingMask = [.minXMargin, .minYMargin]
+
+        selectionCard.wantsLayer = true
+        selectionCard.layer?.cornerRadius = 12
+        selectionCard.layer?.cornerCurve = .continuous
+
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func item(_ title: String, _ action: Selector?, _ key: String = "",
+              mods: NSEvent.ModifierFlags = .command, mine: Bool = true, tag: Int = 0) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        i.keyEquivalentModifierMask = mods
+        i.tag = tag
+        if mine { i.target = self }
+        return i
+    }
+
+    func buildMenu() {
+        let main = NSMenu()
+        func add(_ menu: NSMenu) {
+            let holder = NSMenuItem()
+            holder.submenu = menu
+            main.addItem(holder)
+        }
+
+        let app = NSMenu()
+        app.addItem(item("Make MailCal the Default Mail App", #selector(makeDefaultMailApp)))
+        app.addItem(item("Send Test Notification", #selector(testNotification)))
+        app.addItem(.separator())
+        app.addItem(item("Hide MailCal", #selector(NSApplication.hide(_:)), "h", mine: false))
+        app.addItem(item("Quit MailCal", #selector(NSApplication.terminate(_:)), "q", mine: false))
+        add(app)
+
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(item("Undo", Selector(("undo:")), "z", mine: false))
+        edit.addItem(item("Redo", Selector(("redo:")), "z", mods: [.command, .shift], mine: false))
+        edit.addItem(.separator())
+        edit.addItem(item("Cut", #selector(NSText.cut(_:)), "x", mine: false))
+        edit.addItem(item("Copy", #selector(NSText.copy(_:)), "c", mine: false))
+        edit.addItem(item("Paste", #selector(NSText.paste(_:)), "v", mine: false))
+        edit.addItem(item("Select All", #selector(NSText.selectAll(_:)), "a", mine: false))
+        edit.addItem(.separator())
+        edit.addItem(item("Find…", #selector(showFind), "f"))
+        edit.addItem(item("Find Next", #selector(findNext), "g"))
+        edit.addItem(item("Find Previous", #selector(findPrevious), "g", mods: [.command, .shift]))
+        add(edit)
+
+        let view = NSMenu(title: "View")
+        view.addItem(item("Mail", #selector(pickService(_:)), "1", tag: 0))
+        view.addItem(item("Calendar", #selector(pickService(_:)), "2", tag: 1))
+        view.addItem(.separator())
+        view.addItem(item("Reload", #selector(reload), "r"))
+        view.addItem(item("Back", #selector(back), "["))
+        view.addItem(item("Forward", #selector(forward), "]"))
+        view.addItem(.separator())
+        view.addItem(item("Actual Size", #selector(zoomReset), "0"))
+        view.addItem(item("Zoom In", #selector(zoomIn), "="))
+        let plus = item("Zoom In", #selector(zoomIn), "+")
+        plus.isHidden = true
+        plus.allowsKeyEquivalentWhenHidden = true
+        view.addItem(plus)
+        view.addItem(item("Zoom Out", #selector(zoomOut), "-"))
+        add(view)
+
+        add(profilesMenu)
+
+        let win = NSMenu(title: "Window")
+        win.addItem(item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", mine: false))
+        win.addItem(item("Close", #selector(NSWindow.performClose(_:)), "w", mine: false))
+        add(win)
+
+        NSApp.mainMenu = main
+        NSApp.windowsMenu = win
+    }
+
+    func unread(_ p: Profile) -> Int { unreadCounts[p.id] ?? 0 }
+
+    func profileLabel(_ p: Profile) -> String {
+        let n = unread(p)
+        return n > 0 ? "\(p.name) (\(n))" : p.name
+    }
+
+    // MARK: Sidebar
+
+    func scheduleSidebar() {
+        guard !sidebarPending else { return }
+        sidebarPending = true
+        DispatchQueue.main.async {
+            self.sidebarPending = false
+            self.rebuildSidebar()
+        }
+    }
+
+    func avatarImage(_ p: Profile, index: Int) -> NSImage {
+        if let photo = avatars[p.id] { return photo }
+        let colors: [NSColor] = [.systemBlue, .systemPurple, .systemTeal, .systemOrange, .systemPink, .systemGreen]
+        let color = colors[index % colors.count]
+        let letter = String(p.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
+        return circled { rect in
+            color.setFill()
+            rect.fill()
+            let text = NSAttributedString(string: letter, attributes: [
+                .font: NSFont.systemFont(ofSize: 38, weight: .semibold), .foregroundColor: NSColor.white])
+            let size = text.size()
+            text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
+        }
+    }
+
+    func rebuildSidebar() {
+        rail.subviews.filter { $0 !== selectionCard }.forEach { $0.removeFromSuperview() }
+        if selectionCard.superview == nil { rail.addSubview(selectionCard) }
+        let w = sidebarWidth
+        // Start below the traffic lights, which sit over the top of the sidebar.
+        let chrome = (window.contentView?.bounds.height ?? 0) - window.contentLayoutRect.height
+        var y = max(chrome, 28) + 8
+        sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
+            for (i, p) in profiles.enumerated() {
+                let selected = i == current
+                if selected {
+                    // One persistent card that glides to the selected profile.
+                    let target = NSRect(x: 6, y: y, width: w - 12, height: 100)
+                    selectionCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                    if selectionCard.frame.isEmpty {
+                        selectionCard.frame = target
+                    } else if selectionCard.frame != target {
+                        NSAnimationContext.runAnimationGroup { context in
+                            context.duration = 0.22
+                            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                            selectionCard.animator().frame = target
+                        }
+                    }
+                }
+
+                let avatar = NSButton(image: avatarImage(p, index: i), target: self, action: #selector(pickProfileButton(_:)))
+                avatar.tag = i
+                avatar.isBordered = false
+                avatar.imageScaling = .scaleProportionallyUpOrDown
+                avatar.frame = NSRect(x: (w - 36) / 2, y: y + 10, width: 36, height: 36)
+                avatar.toolTip = p.name
+                avatar.wantsLayer = true
+                avatar.layer?.cornerRadius = 18
+                avatar.layer?.masksToBounds = true
+                avatar.layer?.borderWidth = 0.5
+                avatar.layer?.borderColor = NSColor.separatorColor.cgColor
+                rail.addSubview(avatar)
+
+                let name = NSTextField(labelWithString: p.name)
+                name.font = .systemFont(ofSize: 10, weight: selected ? .semibold : .medium)
+                name.textColor = selected ? .labelColor : .secondaryLabelColor
+                name.alignment = .center
+                name.lineBreakMode = .byTruncatingTail
+                name.frame = NSRect(x: 9, y: y + 50, width: w - 18, height: 14)
+                name.toolTip = p.name
+                rail.addSubview(name)
+
+                let count = unread(p)
+                if count > 0 {
+                    let badge = NSTextField(labelWithString: count > 999 ? "999+" : "\(count)")
+                    badge.font = .systemFont(ofSize: 9.5, weight: .bold)
+                    badge.textColor = .white
+                    badge.alignment = .center
+                    badge.wantsLayer = true
+                    badge.layer?.backgroundColor = NSColor.systemRed.cgColor
+                    badge.layer?.cornerRadius = 7.5
+                    badge.layer?.masksToBounds = true
+                    let width = max(15, badge.intrinsicContentSize.width + 5)
+                    badge.frame = NSRect(x: (w + 36) / 2 + 7 - width, y: y + 5, width: width, height: 15)
+                    badge.toolTip = "\(count) unread"
+                    rail.addSubview(badge)
+                }
+
+                for s in [Service.mail, .calendar] {
+                    let symbol = s == .mail ? "envelope.fill" : "calendar"
+                    guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: s.label) else { continue }
+                    let on = selected && s == service
+                    let button = HoverButton(image: image, target: self, action: #selector(pickTab(_:)))
+                    button.tag = i * 2 + s.rawValue
+                    button.isBordered = false
+                    button.isOn = on
+                    button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+                    button.contentTintColor = on ? .white : .secondaryLabelColor
+                    button.frame = NSRect(x: (w - 60) / 2 + (s == .mail ? 0 : 32), y: y + 69, width: 28, height: 24)
+                    button.toolTip = "\(p.name) — \(s.label)"
+                    button.wantsLayer = true
+                    button.layer?.cornerRadius = 7
+                    button.layer?.cornerCurve = .continuous
+                    button.layer?.backgroundColor = on ? NSColor.controlAccentColor.cgColor : nil
+                    rail.addSubview(button)
+                }
+                y += 106
+            }
+            if let plus = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Profile") {
+                let add = HoverButton(image: plus, target: self, action: #selector(addProfile))
+                add.isBordered = false
+                add.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+                add.contentTintColor = .secondaryLabelColor
+                add.frame = NSRect(x: (w - 30) / 2, y: y + 2, width: 30, height: 30)
+                add.toolTip = "Add Profile"
+                add.wantsLayer = true
+                add.layer?.cornerRadius = 15
+                rail.addSubview(add)
+            }
+        }
+        // Tall enough to scroll when there are more profiles than fit in the window.
+        rail.frame = NSRect(x: 0, y: 0, width: w, height: max(y + 44, railScroll.contentSize.height))
+    }
+
+    // MARK: Account photos
+
+    func loadAvatars() {
+        avatarURLs = UserDefaults.standard.dictionary(forKey: "avatarURLs") as? [String: String] ?? [:]
+        for p in profiles {
+            let file = avatarFolder.appendingPathComponent(p.id.uuidString)
+            if let photo = NSImage(contentsOf: file) {
+                avatars[p.id] = circled { photo.draw(in: $0) }
+            } else {
+                avatarURLs[p.id.uuidString] = nil  // fetch again
+            }
+        }
+    }
+
+    /// The page reports the signed-in account's photo; download and cache it for the sidebar.
+    /// Only the provider's own photo hosts are accepted, whatever address the page reports.
+    func updateAvatar(for id: UUID, from string: String, provider: Provider, store: WKWebsiteDataStore) {
+        guard avatarURLs[id.uuidString] != string, let page = URL(string: string), page.scheme == "https",
+              let host = page.host?.lowercased() else { return }
+        var request: URLRequest
+        var sendCookies = false
+        switch provider {
+        case .google:
+            guard host == "lh3.google.com" || host.hasSuffix(".googleusercontent.com") else { return }
+            // Ask for a larger version than the 32px one in the toolbar.
+            let bigger = string.replacingOccurrences(of: #"=s\d+"#, with: "=s160", options: .regularExpression)
+            request = URLRequest(url: URL(string: bigger) ?? page)
+            sendCookies = true  // Google serves some photos only to the signed-in session
+        case .hostinger:
+            // Rebuild the Gravatar address from its hash alone, dropping every other parameter.
+            guard host == "gravatar.com" || host.hasSuffix(".gravatar.com"), let hash = page.pathComponents.last,
+                  hash.range(of: #"^[0-9a-fA-F]{32,64}$"#, options: .regularExpression) != nil,
+                  let clean = URL(string: "https://gravatar.com/avatar/\(hash)?s=160&d=404") else { return }
+            request = URLRequest(url: clean)
+        }
+        avatarURLs[id.uuidString] = string
+
+        let fetch = { (request: URLRequest) in
+            quietSession.dataTask(with: request) { data, response, _ in
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                DispatchQueue.main.async {
+                    // The profile may have been removed or switched while this was in flight.
+                    guard self.profiles.contains(where: { $0.id == id && $0.kind == provider }),
+                          self.avatarURLs[id.uuidString] == string else { return }
+                    guard status == 200, let data, data.count <= 2_000_000, let photo = NSImage(data: data) else {
+                        self.avatarURLs[id.uuidString] = nil
+                        return
+                    }
+                    try? data.write(to: avatarFolder.appendingPathComponent(id.uuidString))
+                    self.avatars[id] = circled { photo.draw(in: $0) }
+                    UserDefaults.standard.set(self.avatarURLs, forKey: "avatarURLs")
+                    self.scheduleSidebar()
+                }
+            }.resume()
+        }
+        guard sendCookies, let url = request.url else { return fetch(request) }
+        store.httpCookieStore.getAllCookies { all in
+            for (field, value) in HTTPCookie.requestHeaderFields(with: cookies(all, for: url)) {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
+            fetch(request)
+        }
+    }
+
+    func refreshProfileUI() {
+        scheduleSidebar()
+        profilesMenu.removeAllItems()
+        for (i, p) in profiles.enumerated() {
+            let key = i < 9 ? "\(i + 1)" : ""
+            let entry = item(profileLabel(p), #selector(pickProfile(_:)), key, mods: [.command, .option], tag: i)
+            entry.state = i == current ? .on : .off
+            profilesMenu.addItem(entry)
+        }
+        profilesMenu.addItem(.separator())
+        let background = item("Check All Profiles in Background", #selector(toggleBackground))
+        background.state = backgroundCheck ? .on : .off
+        profilesMenu.addItem(background)
+        let serviceItem = NSMenuItem(title: "Mail Service for \(profiles[current].name)", action: nil, keyEquivalent: "")
+        let services = NSMenu()
+        for (i, kind) in Provider.allCases.enumerated() {
+            let entry = item(kind.label, #selector(setProvider(_:)), tag: i)
+            entry.state = profiles[current].kind == kind ? .on : .off
+            services.addItem(entry)
+        }
+        serviceItem.submenu = services
+        profilesMenu.addItem(serviceItem)
+        profilesMenu.addItem(.separator())
+        profilesMenu.addItem(item("Add Profile…", #selector(addProfile)))
+        profilesMenu.addItem(item("Remove Current Profile…", #selector(removeProfile)))
+    }
+
+    /// Updates unread counts in place (no menu rebuild, so open menus aren't disturbed).
+    func refreshUnread() {
+        var total = 0
+        for (i, p) in profiles.enumerated() {
+            total += unread(p)
+            _ = i
+        }
+        scheduleSidebar()
+        for entry in profilesMenu.items where entry.action == #selector(pickProfile(_:)) && entry.tag < profiles.count {
+            entry.title = profileLabel(profiles[entry.tag])
+        }
+        NSApp.dockTile.badgeLabel = total > 0 ? "\(total)" : nil
+    }
+
+    // MARK: Tabs
+
+    func key(_ p: Profile, _ s: Service) -> String { "\(p.id.uuidString)/\(s.rawValue)" }
+
+    var currentTab: Tab? { tabs[key(profiles[current], service)] }
+
+    func tab(_ p: Profile, _ s: Service) -> Tab {
+        let k = key(p, s)
+        if let existing = tabs[k] { return existing }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
+        cfg.applicationNameForUserAgent = "Version/18.5 Safari/605.1.15"
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        cfg.userContentController.add(self, name: "mailcal")
+        let t = Tab(frame: container.bounds, configuration: cfg)
+        t.profileID = p.id
+        t.service = s
+        t.provider = p.kind
+        t.pageZoom = zoom
+        t.autoresizingMask = [.width, .height]
+        t.navigationDelegate = self
+        t.uiDelegate = self
+        t.allowsBackForwardNavigationGestures = true
+        t.isHidden = true
+        // Stay invisible until there's a page to show, so a new view never flashes white.
+        t.alphaValue = 0
+        observers[k + "/url"] = t.observe(\.url) { [weak self] tab, _ in
+            DispatchQueue.main.async { if tab === self?.currentTab { self?.updateTitle() } }
+        }
+        for (suffix, path) in [("/theme", \Tab.themeColor), ("/under", \Tab.underPageBackgroundColor)] {
+            observers[k + suffix] = t.observe(path) { [weak self] tab, _ in
+                DispatchQueue.main.async { if tab === self?.currentTab { self?.updateTint() } }
+            }
+        }
+        container.addSubview(t, positioned: .above, relativeTo: placeholder)
+        observers[k] = t.observe(\.title) { [weak self] tab, _ in
+            DispatchQueue.main.async { self?.titleChanged(tab) }
+        }
+        observers[k + "/progress"] = t.observe(\.estimatedProgress) { [weak self] tab, _ in
+            DispatchQueue.main.async { self?.progressChanged(tab) }
+        }
+        observers[k + "/loading"] = t.observe(\.isLoading) { [weak self] tab, _ in
+            DispatchQueue.main.async { self?.progressChanged(tab) }
+        }
+        revealEventually(t)
+        if s == .mail {
+            feedSeen[p.id] = nil  // the page announces its own mail while it's open
+            signedOut.remove(p.id)
+        }
+        tabs[k] = t
+        t.load(URLRequest(url: p.kind.home(s)))
+        return t
+    }
+
+    func show() {
+        let p = profiles[current]
+        let active = tab(p, service)
+        for t in tabs.values { t.isHidden = t !== active }
+        lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
+        if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
+        active.lastActive = Date()
+        active.frame = container.bounds
+        if lastShown !== active, active.revealed {  // quick cross-fade when switching views
+            active.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                active.animator().alphaValue = 1
+            }
+        }
+        lastShown = active
+        if findBar.isHidden { window.makeFirstResponder(active) }
+        updateTitle()
+        refreshProfileUI()
+        updateTint()
+        updatePlaceholder()
+        updateProgress()
+        saveState()
+    }
+
+    /// The window title names the profile and view. If the page has gone somewhere
+    /// other than the mail service (a company sign-in page, for instance), the title
+    /// also shows the site it is really on, so it can't pass itself off as your mailbox.
+    func updateTitle() {
+        guard profiles.indices.contains(current) else { return }
+        let p = profiles[current]
+        var title = "\(p.name) — \(service.label)"
+        if let host = currentTab?.url?.host?.lowercased(), !p.kind.hosts.contains(host) { title += " — on \(host)" }
+        window.title = title
+    }
+
+    // MARK: Loading state
+
+    func reveal(_ tab: Tab) {
+        guard !tab.revealed else { return }
+        tab.revealed = true
+        tab.failure = nil
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.2
+            tab.animator().alphaValue = 1
+        }
+        if tab === currentTab {
+            updatePlaceholder()
+            updateTint()
+        }
+    }
+
+    /// Colours the strip behind the toolbar to match the page beneath it, the way Safari does.
+    func updateTint() {
+        guard window != nil else { return }
+        var pageColor: NSColor?
+        if let tab = currentTab, tab.revealed, tab.failure == nil {
+            pageColor = (tab.themeColor ?? tab.underPageBackgroundColor)?.usingColorSpace(.sRGB)
+        }
+        // The app's own chrome always follows the system's light/dark setting. Only borrow
+        // the page's colour when it suits that setting: a light page never turns the
+        // toolbar light in dark mode (and a dark page never darkens it in light mode).
+        let systemIsDark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if let c = pageColor, c.alphaComponent > 0.5 {
+            let brightness = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+            if (brightness <= 0.55) != systemIsDark { pageColor = nil }
+        } else {
+            pageColor = nil
+        }
+        refreshLayerColors()
+        let fade = CABasicAnimation(keyPath: "backgroundColor")
+        fade.duration = 0.25
+        headerTint.layer?.add(fade, forKey: "tint")
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            headerTint.layer?.backgroundColor = (pageColor ?? NSColor.windowBackgroundColor).cgColor
+        }
+    }
+
+    func refreshLayerColors() {
+        window.effectiveAppearance.performAsCurrentDrawingAppearance {
+            container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            progressBar.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            findGlass.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+        sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
+            divider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        }
+    }
+
+    func progressChanged(_ tab: Tab) {
+        if !tab.revealed, tab.failure == nil, tab.estimatedProgress >= 0.75 { reveal(tab) }
+        if tab === currentTab { updateProgress() }
+    }
+
+    func updatePlaceholder() {
+        guard let tab = currentTab else { return }
+        if let failure = tab.failure {
+            spinner.stopAnimation(nil)
+            statusLabel.stringValue = "Couldn't load \(service.label) for \(profiles[current].name).\n\(failure)"
+            retryButton.isHidden = false
+            placeholder.isHidden = false
+        } else if !tab.revealed {
+            spinner.startAnimation(nil)
+            statusLabel.stringValue = "Loading \(service.label)…"
+            retryButton.isHidden = true
+            placeholder.isHidden = false
+        } else {
+            spinner.stopAnimation(nil)
+            placeholder.isHidden = true
+        }
+    }
+
+    /// A thin accent-coloured bar along the top of the page while it loads.
+    func updateProgress() {
+        guard let tab = currentTab else { return }
+        let size = container.bounds.size
+        let top = size.height - 2
+        if tab.isLoading, tab.estimatedProgress < 1, tab.failure == nil {
+            let width = size.width * max(0.06, tab.estimatedProgress)
+            if progressBar.isHidden || progressBar.frame.width > width {
+                progressBar.frame = NSRect(x: 0, y: top, width: 0, height: 2)
+            }
+            progressBar.isHidden = false
+            progressBar.alphaValue = 1
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.25
+                progressBar.animator().frame = NSRect(x: 0, y: top, width: width, height: 2)
+            }
+        } else if !progressBar.isHidden, progressBar.alphaValue == 1 {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.3
+                self.progressBar.animator().frame = NSRect(x: 0, y: top, width: size.width, height: 2)
+                self.progressBar.animator().alphaValue = 0
+            }, completionHandler: {
+                if self.currentTab?.isLoading != true { self.progressBar.isHidden = true }
+            })
+        }
+    }
+
+    @objc func retry() {
+        guard let tab = currentTab else { return }
+        tab.failure = nil
+        if tab.url == nil, let p = profiles.first(where: { $0.id == tab.profileID }) {
+            tab.load(URLRequest(url: p.kind.home(tab.service)))
+        } else {
+            tab.reload()
+        }
+        revealEventually(tab)
+        updatePlaceholder()
+    }
+
+    /// A safety net: a page that loads slowly or oddly is shown anyway after ten seconds,
+    /// so a view can never stay hidden behind the spinner for good.
+    func revealEventually(_ tab: Tab) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak tab] in
+            if let tab, !tab.revealed, tab.failure == nil { self?.reveal(tab) }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loadFailed(webView, error)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let tab = webView as? Tab { reveal(tab) }
+        if let feed = webView as? FeedView { readFeed(feed) }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loadFailed(webView, error)
+    }
+
+    func loadFailed(_ webView: WKWebView, _ error: Error) {
+        if let feed = webView as? FeedView { return endFeed(feed) }  // try again next time
+        let e = error as NSError
+        // Ignore loads we cancelled ourselves (links handed to Chrome, downloads). If a
+        // page is already on screen it simply stays; only a blank view gets the message.
+        guard let tab = webView as? Tab, e.domain == NSURLErrorDomain, e.code != NSURLErrorCancelled,
+              !tab.revealed else { return }
+        tab.failure = e.localizedDescription
+        tab.alphaValue = 0
+        if tab === currentTab {
+            updatePlaceholder()
+            updateProgress()
+            updateTint()
+        }
+    }
+
+    /// Colours that are baked into layers need refreshing when light/dark mode changes.
+    func applyAppearance() {
+        updateTint()
+        scheduleSidebar()
+    }
+
+    // MARK: Toolbar
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.navigation, .flexibleSpace, .reload]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.navigation, .flexibleSpace, .reload]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if identifier == .navigation {
+            let images = ["chevron.left", "chevron.right"].compactMap {
+                NSImage(systemSymbolName: $0, accessibilityDescription: nil)
+            }
+            let group = NSToolbarItemGroup(itemIdentifier: identifier, images: images, selectionMode: .momentary,
+                                           labels: ["Back", "Forward"], target: self, action: #selector(navigate(_:)))
+            group.label = "Back/Forward"
+            group.isNavigational = true
+            return group
+        }
+        if identifier == .reload {
+            let reloadItem = NSToolbarItem(itemIdentifier: identifier)
+            reloadItem.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload")
+            reloadItem.label = "Reload"
+            reloadItem.toolTip = "Reload"
+            reloadItem.isBordered = true
+            reloadItem.target = self
+            reloadItem.action = #selector(reload)
+            return reloadItem
+        }
+        return nil
+    }
+
+    @objc func navigate(_ sender: NSToolbarItemGroup) {
+        if sender.selectedIndex == 0 { back() } else { forward() }
+    }
+
+    func titleChanged(_ tab: Tab) {
+        // Gmail's inbox title looks like "Inbox (37) - you@example.com - Gmail". Other
+        // views (a message, a search) carry no count, so keep the last known one.
+        guard tab.service == .mail, let title = tab.title,
+              tab.url?.host?.lowercased() == tab.provider.host(.mail) else { return }
+        if tab.provider == .google {
+            guard let match = title.firstMatch(of: #/^Inbox(?: \(([\d,]+)\))? - /#) else { return }
+            unreadCounts[tab.profileID] = min(match.1.flatMap { Int($0.filter(\.isNumber)) } ?? 0, maxUnread)
+        } else {
+            // Hostinger leads its title with the count, as in "(12) Inbox - you@example.com".
+            // Anchored to the start so a number in a message's subject is never mistaken for it.
+            guard !title.isEmpty else { return }
+            unreadCounts[tab.profileID] = min(title.firstMatch(of: #/^\((\d+)\)/#).flatMap { Int($0.1) } ?? 0, maxUnread)
+        }
+        refreshUnread()
+    }
+
+    // MARK: Memory and background checking
+
+    /// Runs once a minute. Closes views nobody has looked at for a while, and keeps an eye
+    /// on mail for profiles that have no page open, without loading a whole inbox to do it.
+    @objc func housekeep() {
+        let now = Date()
+        // With the window closed or minimised, the selected view is idle like any other.
+        hiddenSince = window.isVisible ? nil : (hiddenSince ?? now)
+        let unseen = hiddenSince.map { now.timeIntervalSince($0) > idleLimit } ?? false
+        for (k, t) in Array(tabs) {
+            let idle = t === currentTab ? unseen : now.timeIntervalSince(t.lastActive) > idleLimit
+            guard idle else { continue }
+            // An inbox that is the only way to learn its unread count stays open while
+            // background checking is on: Hostinger always, Gmail only if its feed is unavailable.
+            if t.service == .mail, backgroundCheck, t.provider != .google || feedUnsupported.contains(t.profileID) { continue }
+            close(t, key: k)
+        }
+        guard backgroundCheck else { return }
+        // Only profiles you have opened yourself are checked: one imported from Chrome
+        // and never used causes no requests at all. A profile found signed out is left
+        // alone until you open it again.
+        for p in profiles where tabs[key(p, .mail)] == nil && opened.contains(p.id.uuidString) && !signedOut.contains(p.id) {
+            if p.kind == .google, !feedUnsupported.contains(p.id) {
+                checkFeed(p)
+            } else {
+                _ = tab(p, .mail)
+            }
+        }
+    }
+
+    /// Asks Gmail's small unread feed how many messages are waiting, by loading it in a
+    /// hidden, script-less web view that is thrown away as soon as it has answered. That
+    /// costs a brief blip, where keeping the inbox page open costs hundreds of megabytes.
+    /// WebKit sends the profile's own cookies itself; the app never handles them here.
+    func checkFeed(_ p: Profile) {
+        guard feedViews[p.id] == nil, let url = URL(string: "https://mail.google.com/mail/u/0/feed/atom") else { return }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = FeedView(frame: .zero, configuration: cfg)
+        view.profileID = p.id
+        view.navigationDelegate = self
+        feedViews[p.id] = view
+        view.load(URLRequest(url: url))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak view] in
+            if let view { self?.endFeed(view) }  // give up on a check that hasn't answered
+        }
+    }
+
+    func endFeed(_ view: FeedView) {
+        view.stopLoading()
+        view.navigationDelegate = nil
+        if feedViews[view.profileID] === view { feedViews[view.profileID] = nil }
+    }
+
+    func readFeed(_ view: FeedView) {
+        view.evaluateJavaScript("new XMLSerializer().serializeToString(document)") { result, _ in
+            // A check that timed out or couldn't be read says nothing either way.
+            if self.feedViews[view.profileID] === view, let xml = result as? String {
+                self.feedArrived(view.profileID, status: 200, xml: xml)
+            }
+            self.endFeed(view)
+        }
+    }
+
+    func feedArrived(_ id: UUID, status: Int, xml: String) {
+        guard backgroundCheck, let p = profiles.first(where: { $0.id == id }), p.kind == .google,
+              tabs[key(p, .mail)] == nil else { return }
+        // Offline, rate-limited or a server hiccup: says nothing; try again next time.
+        if status == 0 || status == 429 || status >= 500 { return }
+        if (300..<400).contains(status) || status == 401 || status == 403 {  // signed out
+            signedOut.insert(id)
+            unreadCounts[id] = 0
+            return refreshUnread()
+        }
+        guard status == 200, let count = xml.firstMatch(of: #/<fullcount>(\d+)</fullcount>/#).flatMap({ Int($0.1) }) else {
+            // Not a feed we can read. Only after three such answers in a row is the
+            // account treated as having no feed, and its inbox kept open instead.
+            feedStrikes[id, default: 0] += 1
+            if feedStrikes[id, default: 0] >= 3 { feedUnsupported.insert(id) }
+            return
+        }
+        feedStrikes[id] = nil
+        unreadCounts[id] = min(count, maxUnread)
+        refreshUnread()
+
+        // Notify about messages that weren't in the feed last time. The first look after
+        // an inbox closes only takes note of what's there, so nothing is announced twice.
+        var current: Set<String> = []
+        var fresh: [(id: String, from: String, subject: String)] = []
+        for entry in xml.components(separatedBy: "<entry>").dropFirst() {
+            guard let entryID = xmlText("id", in: entry) else { continue }
+            current.insert(entryID)
+            if let seen = feedSeen[id], !seen.contains(entryID) {
+                fresh.append((entryID, xmlText("name", in: entry) ?? "New mail", xmlText("title", in: entry) ?? ""))
+            }
+        }
+        feedSeen[id] = current
+        for mail in fresh.prefix(3) {
+            notify(id: "\(id.uuidString)|\(Service.mail.rawValue)|feed.\(abs(mail.id.hashValue))",
+                   title: String(mail.from.prefix(200)), body: String(mail.subject.prefix(500)),
+                   subtitle: profiles.count > 1 ? p.name : nil)
+        }
+    }
+
+    // MARK: Actions
+
+    @objc func pickProfileButton(_ sender: NSButton) {
+        guard sender.tag < profiles.count else { return }
+        current = sender.tag
+        show()
+    }
+
+    @objc func pickTab(_ sender: NSButton) {
+        guard sender.tag / 2 < profiles.count else { return }
+        current = sender.tag / 2
+        service = Service(rawValue: sender.tag % 2) ?? .mail
+        show()
+    }
+    @objc func pickService(_ sender: NSMenuItem) { service = Service(rawValue: sender.tag) ?? .mail; show() }
+    @objc func pickProfile(_ sender: NSMenuItem) {
+        guard profiles.indices.contains(sender.tag) else { return }
+        current = sender.tag
+        show()
+    }
+    @objc func reload() { currentTab?.reload() }
+    @objc func back() { currentTab?.goBack() }
+    @objc func forward() { currentTab?.goForward() }
+
+    @objc func zoomIn() { setZoom(zoom + 0.1) }
+    @objc func zoomOut() { setZoom(zoom - 0.1) }
+    @objc func zoomReset() { setZoom(1) }
+
+    func setZoom(_ value: CGFloat) {
+        zoom = min(max(value, 0.5), 2.5)
+        for t in tabs.values { t.pageZoom = zoom }
+        saveState()
+    }
+
+    @objc func toggleBackground() {
+        backgroundCheck.toggle()
+        if !backgroundCheck { for view in Array(feedViews.values) { endFeed(view) } }  // stop checks in flight
+        refreshProfileUI()
+        housekeep()
+    }
+
+    @objc func addProfile() {
+        let chrome = chromeProfiles()
+        let name = NSTextField(frame: NSRect(x: 0, y: 68, width: 280, height: 24))
+        name.placeholderString = "Profile name"
+        let serviceBox = NSPopUpButton(frame: NSRect(x: 0, y: 34, width: 280, height: 26))
+        serviceBox.addItems(withTitles: Provider.allCases.map { "Mail service: \($0.label)" })
+        let pick = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
+        pick.addItem(withTitle: "Links open in: last-used Chrome profile")
+        pick.addItems(withTitles: chrome.map { "Links open in: \($0.name)" })
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 94))
+        box.addSubview(name)
+        box.addSubview(serviceBox)
+        box.addSubview(pick)
+
+        let alert = NSAlert()
+        alert.messageText = "Add Profile"
+        alert.informativeText = "Each profile keeps its own separate sign-in."
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = name
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let i = pick.indexOfSelectedItem
+        let dir = i > 0 ? chrome[i - 1].dir : nil
+        let label = name.stringValue.trimmingCharacters(in: .whitespaces)
+        profiles.append(Profile(id: UUID(), name: label.isEmpty ? "Profile \(profiles.count + 1)" : label, chromeDir: dir,
+                                provider: Provider.allCases[max(serviceBox.indexOfSelectedItem, 0)]))
+        current = profiles.count - 1
+        refreshProfileUI()
+        show()
+    }
+
+    /// Shuts one view down completely, so its page stops running and its memory is freed.
+    func close(_ tab: Tab, key k: String) {
+        for suffix in ["", "/progress", "/loading", "/theme", "/under", "/url"] { observers.removeValue(forKey: k + suffix) }
+        tab.stopLoading()
+        tab.navigationDelegate = nil
+        tab.uiDelegate = nil
+        tab.configuration.userContentController.removeScriptMessageHandler(forName: "mailcal")
+        tab.removeFromSuperview()
+        tabs.removeValue(forKey: k)
+    }
+
+    /// Closes a profile's views (its sign-in stays stored).
+    func dropTabs(_ p: Profile) {
+        for s in [Service.mail, .calendar] {
+            let k = key(p, s)
+            if let t = tabs[k] { close(t, key: k) }
+        }
+    }
+
+    /// Forgets everything remembered about a profile's account, for when it is removed
+    /// or pointed at a different mail service.
+    func forgetAccount(_ p: Profile) {
+        dropTabs(p)
+        avatars[p.id] = nil
+        avatarURLs[p.id.uuidString] = nil
+        UserDefaults.standard.set(avatarURLs, forKey: "avatarURLs")
+        try? FileManager.default.removeItem(at: avatarFolder.appendingPathComponent(p.id.uuidString))
+        unreadCounts[p.id] = nil
+        feedSeen[p.id] = nil
+        feedUnsupported.remove(p.id)
+        feedStrikes[p.id] = nil
+        signedOut.remove(p.id)
+        if let view = feedViews[p.id] { endFeed(view) }
+        opened.remove(p.id.uuidString)
+        UserDefaults.standard.set(Array(opened), forKey: "opened")
+    }
+
+    @objc func setProvider(_ sender: NSMenuItem) {
+        guard Provider.allCases.indices.contains(sender.tag), profiles.indices.contains(current) else { return }
+        let kind = Provider.allCases[sender.tag]
+        let p = profiles[current]
+        guard p.kind != kind else { return }
+        forgetAccount(p)
+        profiles[current].provider = kind
+        show()
+        refreshUnread()
+    }
+
+    @objc func removeProfile() {
+        guard profiles.count > 1 else { NSSound.beep(); return }
+        let p = profiles[current]
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Remove “\(p.name)”?"
+        alert.informativeText = "This signs the profile out and deletes its stored cookies and site data in MailCal. Your Google account and Chrome are not affected."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        forgetAccount(p)
+        deleteStore(p.id)
+        profiles.remove(at: current)
+        current = min(current, profiles.count - 1)
+        refreshProfileUI()
+        show()
+        refreshUnread()
+    }
+
+    /// Deletes a removed profile's stored sign-in. The request is saved first and only
+    /// cleared once WebKit confirms, so quitting early or a failure is retried at launch.
+    func deleteStore(_ id: UUID) {
+        let defaults = UserDefaults.standard
+        var pending = Set(defaults.stringArray(forKey: "pendingStoreDeletions") ?? [])
+        pending.insert(id.uuidString)
+        defaults.set(Array(pending), forKey: "pendingStoreDeletions")
+        // Give WebKit a moment to let go of the store after its views shut down.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            WKWebsiteDataStore.remove(forIdentifier: id) { error in
+                DispatchQueue.main.async {
+                    if let error {
+                        NSLog("MailCal: couldn't delete a removed profile's site data yet (%@)", error.localizedDescription)
+                        return
+                    }
+                    var left = Set(defaults.stringArray(forKey: "pendingStoreDeletions") ?? [])
+                    left.remove(id.uuidString)
+                    defaults.set(Array(left), forKey: "pendingStoreDeletions")
+                }
+            }
+        }
+    }
+
+    // MARK: Find on page
+
+    @objc func showFind() {
+        let b = container.bounds
+        let size = findBar.frame.size
+        let target = NSRect(x: b.width - size.width - 14, y: b.height - size.height - 10, width: size.width, height: size.height)
+        container.addSubview(findBar, positioned: .above, relativeTo: nil)
+        if findBar.isHidden {  // drop in from just above
+            findBar.frame = target.offsetBy(dx: 0, dy: 10)
+            findBar.alphaValue = 0
+            findBar.isHidden = false
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                findBar.animator().frame = target
+                findBar.animator().alphaValue = 1
+            }
+        } else {
+            findBar.frame = target
+        }
+        findField.textColor = .labelColor
+        window.makeFirstResponder(findField)
+    }
+
+    func hideFind() {
+        guard !findBar.isHidden else { return }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            self.findBar.animator().alphaValue = 0
+        }, completionHandler: { self.findBar.isHidden = true })
+        if let t = currentTab { window.makeFirstResponder(t) }
+    }
+
+    @objc func closeFind() { hideFind() }
+
+    @objc func findNext() { find(backwards: false) }
+    @objc func findPrevious() { find(backwards: true) }
+
+    func find(backwards: Bool) {
+        guard !findBar.isHidden, !findField.stringValue.isEmpty, let t = currentTab else { return showFind() }
+        let cfg = WKFindConfiguration()
+        cfg.backwards = backwards
+        cfg.wraps = true
+        cfg.caseSensitive = false
+        t.find(findField.stringValue, configuration: cfg) { result in
+            self.findField.textColor = result.matchFound ? .labelColor : .systemRed  // red text: nothing found
+            if !result.matchFound { NSSound.beep() }
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        guard control === findField, selector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+        hideFind()
+        return true
+    }
+
+    // MARK: Compose from mailto links
+
+    func compose(_ mailto: URL, in profile: Profile? = nil) {
+        guard window != nil else { pendingMailto = mailto; return }
+        let p = profile ?? profiles[current]
+        current = profiles.firstIndex { $0.id == p.id } ?? current
+        service = .mail
+        if p.kind == .google {
+            // Gmail's own handler for mailto links: opens the inbox with a compose window filled in.
+            var safe = CharacterSet.alphanumerics
+            safe.insert(charactersIn: "-._~")
+            if let encoded = mailto.absoluteString.addingPercentEncoding(withAllowedCharacters: safe),
+               let url = URL(string: "https://mail.google.com/mail/?extsrc=mailto&url=\(encoded)") {
+                tab(p, .mail).load(URLRequest(url: url))
+            }
+        }
+        // Hostinger has no address that starts a message, so its mail is just brought forward.
+        show()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func makeDefaultMailApp() {
+        NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: "mailto") { error in
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                if let error {
+                    alert.alertStyle = .warning
+                    alert.messageText = "Couldn't set the default mail app"
+                    alert.informativeText = error.localizedDescription
+                } else {
+                    alert.messageText = "MailCal is now the default mail app"
+                    alert.informativeText = "Email links open a new message in whichever profile is selected. To change it back, open Mail → Settings → General → Default email reader."
+                }
+                alert.runModal()
+            }
+        }
+    }
+
+    // MARK: Notifications
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let tab = message.webView as? Tab, let body = message.body as? [String: Any],
+              let type = body["type"] as? String, let id = body["id"] as? String else { return }
+        // Only the mail and calendar pages themselves may talk to the app: not sign-in
+        // pages, embedded third-party frames, or wherever a redirect happens to land.
+        let origin = message.frameInfo.securityOrigin
+        let allowed = [tab.provider.host(.mail), tab.provider.host(.calendar)]
+        guard origin.protocol == "https", origin.port == 0 || origin.port == 443, allowed.contains(origin.host),
+              let page = tab.url?.host?.lowercased(), allowed.contains(page) else { return }
+        if type == "avatar" {
+            if message.frameInfo.isMainFrame, let url = body["url"] as? String {
+                updateAvatar(for: tab.profileID, from: url, provider: tab.provider, store: tab.configuration.websiteDataStore)
+            }
+            return
+        }
+        let nid = "\(tab.profileID.uuidString)|\(tab.service.rawValue)|\(id)"
+        if type == "notify" {
+            if notificationFrames.count > 200 { notificationFrames.removeAll() }
+            notificationFrames[nid] = message.frameInfo
+            let name = profiles.count > 1 ? profiles.first { $0.id == tab.profileID }?.name : nil
+            notify(id: nid, title: String((body["title"] as? String ?? tab.service.label).prefix(200)),
+                   body: String((body["body"] as? String ?? "").prefix(500)), subtitle: name)
+        } else if type == "close" {
+            notificationFrames[nid] = nil
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [nid])
+        }
+    }
+
+    func notify(id: String, title: String, body: String, subtitle: String?, onDenied: (() -> Void)? = nil) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+            guard granted else {
+                NSLog("MailCal: notifications not allowed (%@)", error?.localizedDescription ?? "denied")
+                if let onDenied { DispatchQueue.main.async(execute: onDenied) }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            if let subtitle { content.subtitle = subtitle }
+            content.sound = .default
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
+                if let error { NSLog("MailCal: couldn't post notification (%@)", error.localizedDescription) }
+            }
+        }
+    }
+
+    @objc func testNotification() {
+        notify(id: "test", title: "MailCal", body: "Notifications are working.", subtitle: nil) {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Notifications are turned off for MailCal"
+            alert.informativeText = "Allow them in System Settings → Notifications → MailCal."
+            alert.runModal()
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let nid = response.notification.request.identifier
+        DispatchQueue.main.async {
+            self.openNotification(nid)
+            completionHandler()
+        }
+    }
+
+    func openNotification(_ nid: String) {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let parts = nid.split(separator: "|").map(String.init)
+        guard parts.count == 3, let pid = UUID(uuidString: parts[0]),
+              let index = profiles.firstIndex(where: { $0.id == pid }),
+              let raw = Int(parts[1]), let target = Service(rawValue: raw) else { return }
+        current = index
+        service = target
+        show()
+        // Let the page run its own click handler (Gmail opens the message).
+        if let frame = notificationFrames.removeValue(forKey: nid), let jsID = parts[2].data(using: .utf8),
+           let quoted = try? JSONEncoder().encode(String(decoding: jsID, as: UTF8.self)) {
+            let js = "window.__mailcalClick && window.__mailcalClick(\(String(decoding: quoted, as: UTF8.self)))"
+            currentTab?.evaluateJavaScript(js, in: frame, in: .page) { _ in }
+        }
+    }
+
+    // MARK: Link routing
+
+    /// Whether a page may reach outside the app right now: open something in Chrome,
+    /// start an email, or hand a link to the system. Only the view you are looking at
+    /// may, and only off the back of your own click or keypress in it. That input is
+    /// used up by one action, so a script can't ride on it to open things in a loop,
+    /// and a view in the background can never open anything.
+    func mayActOutside(_ tab: Tab, clicked: Bool) -> Bool {
+        guard tab === currentTab, window.isKeyWindow else { return false }
+        let now = Date()
+        if now.timeIntervalSince(lastInput) < 3 {
+            lastInput = .distantPast
+            lastOutside = now
+            return true
+        }
+        // A link activated without a mouse or key event (assistive tools do this) is
+        // still allowed, but at most once a second.
+        guard clicked, now.timeIntervalSince(lastOutside) > 1 else { return false }
+        lastOutside = now
+        return true
+    }
+
+    func openInChrome(_ url: URL, from tab: Tab) {
+        // Web addresses only. This also guarantees the argument handed to Chrome below
+        // starts with "http", so it can never be read as a command-line switch.
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            NSWorkspace.shared.open(url)  // no Chrome: fall back to the default browser
+            return
+        }
+        if let dir = profiles.first(where: { $0.id == tab.profileID })?.chromeDir,
+           !dir.isEmpty, !dir.contains("/"), !dir.contains(".."), !dir.hasPrefix("-") {
+            let p = Process()
+            p.executableURL = chrome.appendingPathComponent("Contents/MacOS/Google Chrome")
+            p.arguments = ["--profile-directory=\(dir)", url.absoluteString]
+            if (try? p.run()) != nil { return }
+        }
+        NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    func route(_ url: URL, from tab: Tab) {
+        guard let host = url.host, tab.provider.hosts.contains(host) else { return openInChrome(url, from: tab) }
+        let target = tab.provider.service(for: url)
+        if let target, target != tab.service, let p = profiles.first(where: { $0.id == tab.profileID }) {
+            current = profiles.firstIndex { $0.id == p.id } ?? current
+            service = target
+            self.tab(p, target).load(URLRequest(url: url))
+            show()
+        } else {
+            tab.load(URLRequest(url: url))
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let feed = webView as? FeedView {
+            // A feed check may only ever load Gmail's feed. Being sent anywhere else
+            // (the sign-in page) means the profile is signed out.
+            if let url = action.request.url, url.scheme == "https", url.host == "mail.google.com",
+               url.path.hasSuffix("/feed/atom") {
+                return decisionHandler(.allow)
+            }
+            feedArrived(feed.profileID, status: 302, xml: "")
+            endFeed(feed)
+            return decisionHandler(.cancel)
+        }
+        guard let tab = webView as? Tab, let url = action.request.url else { return decisionHandler(.cancel) }
+        if action.shouldPerformDownload { return decisionHandler(.download) }
+        let scheme = url.scheme?.lowercased() ?? ""
+        let web = scheme == "http" || scheme == "https"
+        let clicked = action.navigationType == .linkActivated
+
+        if scheme == "mailto" {
+            if mayActOutside(tab, clicked: clicked) { compose(url, in: profiles.first { $0.id == tab.profileID }) }
+            return decisionHandler(.cancel)
+        }
+        if action.targetFrame == nil {  // link or script asked for a new window
+            if web {
+                // Staying inside the app needs no permission; leaving it does.
+                let staysInside = tab.provider.hosts.contains(url.host?.lowercased() ?? "")
+                if staysInside || mayActOutside(tab, clicked: clicked) { route(url, from: tab) }
+            }
+            return decisionHandler(.cancel)
+        }
+        guard action.targetFrame?.isMainFrame == true else { return decisionHandler(.allow) }
+        if !web {
+            if ["about", "blob", "data", "javascript"].contains(scheme) { return decisionHandler(.allow) }
+            // A few harmless schemes go to the system, and only from a link you clicked.
+            // Everything else (files, network shares, other apps' URL schemes) is refused.
+            if clicked, ["tel", "sms", "facetime", "facetime-audio"].contains(scheme),
+               mayActOutside(tab, clicked: true) { NSWorkspace.shared.open(url) }
+            return decisionHandler(.cancel)
+        }
+        // Only clicked links leave the app; redirects (e.g. company single sign-on) stay inside.
+        if clicked {
+            if !tab.provider.hosts.contains(url.host?.lowercased() ?? "") {
+                if mayActOutside(tab, clicked: true) { openInChrome(url, from: tab) }
+                return decisionHandler(.cancel)
+            }
+            // A calendar link clicked in mail (or the reverse) switches views, so the
+            // wrong site never ends up loaded in this one.
+            if let target = tab.provider.service(for: url), target != tab.service {
+                route(url, from: tab)
+                return decisionHandler(.cancel)
+            }
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if let feed = webView as? FeedView {
+            let status = (response.response as? HTTPURLResponse)?.statusCode ?? 0
+            let isXML = (response.response.mimeType ?? "").lowercased().contains("xml")
+            if status == 200, isXML, response.canShowMIMEType { return decisionHandler(.allow) }
+            feedArrived(feed.profileID, status: status == 200 ? 415 : status, xml: "")  // 415: not a feed we can read
+            endFeed(feed)
+            return decisionHandler(.cancel)
+        }
+        decisionHandler(response.canShowMIMEType ? .allow : .download)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
+
+    // MARK: Attachments
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        // Only the view you're looking at may ask to attach files.
+        guard webView === currentTab, window.isVisible else { return completionHandler(nil) }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        // Only the view you're looking at may offer a download.
+        guard (download.webView as? Tab) === currentTab, window.isVisible else { return completionHandler(nil) }
+        // Always ask: a page must never be able to drop a file onto disk unprompted.
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = safeFilename(suggestedFilename)
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        panel.canCreateDirectories = true
+        // Say where it's coming from, since a view you aren't looking at can start one.
+        var source = response.url?.host ?? download.originalRequest?.url?.host ?? "this page"
+        if let tab = download.webView as? Tab, let p = profiles.first(where: { $0.id == tab.profileID }) {
+            source += " (\(p.name))"
+        }
+        panel.message = "Save a file from \(source)"
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return completionHandler(nil) }
+            // Download under a temporary name beside the destination and swap it in only
+            // once complete, so a failed download never destroys a file it was replacing.
+            let temp = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).mailcal-download")
+            // If a file is already there, the panel has just asked you about replacing it.
+            let replacing = FileManager.default.fileExists(atPath: url.path)
+            self.pendingDownloads[ObjectIdentifier(download)] = (temp, url, replacing)
+            completionHandler(temp)
+        }
+        panel.beginSheetModal(for: window, completionHandler: finish)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let job = pendingDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        let files = FileManager.default
+        do {
+            if job.replacing, files.fileExists(atPath: job.final.path) {
+                _ = try files.replaceItemAt(job.final, withItemAt: job.temp)
+            } else {
+                // You didn't agree to replace anything, so if a file has appeared at that
+                // name while downloading, save beside it under a numbered name instead.
+                var destination = job.final
+                let base = job.final.deletingPathExtension().lastPathComponent, ext = job.final.pathExtension
+                var n = 1
+                while files.fileExists(atPath: destination.path) {
+                    n += 1
+                    destination = job.final.deletingLastPathComponent()
+                        .appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+                }
+                try files.moveItem(at: job.temp, to: destination)
+            }
+            NSApp.requestUserAttention(.informationalRequest)
+        } catch {
+            try? files.removeItem(at: job.temp)
+            NSLog("MailCal: couldn't save a download (%@)", error.localizedDescription)
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let job = pendingDownloads.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: job.temp)
+        }
+    }
+
+    // MARK: Page dialogs
+
+    /// Shows a page's alert, confirm or prompt as a sheet. A page in a view you aren't
+    /// looking at doesn't get to interrupt: its dialog is answered as if dismissed.
+    func present(_ alert: NSAlert, for webView: WKWebView, from frame: WKFrameInfo, message: String,
+                 then: @escaping (Bool) -> Void) {
+        guard webView === currentTab, window.isVisible else { return then(false) }
+        alert.messageText = frame.securityOrigin.host.isEmpty ? "This page says" : frame.securityOrigin.host
+        alert.informativeText = String(message.prefix(2000))
+        alert.beginSheetModal(for: window) { then($0 == .alertFirstButtonReturn) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.addButton(withTitle: "OK")
+        present(alert, for: webView, from: frame, message: message) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        present(alert, for: webView, from: frame, message: message, then: completionHandler)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        present(alert, for: webView, from: frame, message: prompt) { completionHandler($0 ? field.stringValue : nil) }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

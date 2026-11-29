@@ -1,0 +1,118 @@
+# MailCal
+
+A small native macOS app that gives webmail and its calendar their own window, with
+separate sign-ins per account. Links to anything else open in Chrome.
+
+It is a thin shell around the system's WebKit: one Swift file, no bundled browser
+engine, and a binary of a few hundred kilobytes. It supports Gmail with Google
+Calendar, and Hostinger mail with Hostinger calendar.
+
+MailCal is a personal project. It is not affiliated with or endorsed by Google or
+Hostinger.
+
+## Features
+
+- **Profiles.** Each profile has its own isolated cookies and sign-in, so several
+  accounts stay signed in side by side.
+- **Sidebar.** Every profile shows its account photo, an unread count, and buttons for
+  Mail and Calendar.
+- **Links open in Chrome.** A link you click that leads outside the mail and calendar
+  sites opens in Chrome, in the Chrome profile you matched to that MailCal profile. If
+  Chrome isn't installed, your default browser is used. Redirects, such as a company
+  single sign-on page, stay inside the app.
+- **Notifications.** Web notifications from the mail and calendar pages are forwarded
+  to native macOS notifications.
+- **Default mail app.** MailCal can register for `mailto:` links. For a Gmail profile
+  it opens a filled-in compose window; for a Hostinger profile it only brings the
+  mailbox forward, because Hostinger has no address that starts a message.
+- **Downloads ask first.** Every download shows a save panel naming where it came
+  from, and replaces an existing file only if you agreed to and only once it has
+  finished. Only the view you are looking at can offer one.
+- **The usual comforts.** Zoom, find on page, back and forward, a loading bar, and
+  light and dark mode.
+
+## Build
+
+You need macOS 14 or later and the Xcode command line tools.
+
+```sh
+./build.sh
+open MailCal.app
+```
+
+`icon/make-icon.sh` rebuilds the app icon from `icon/icon-source.png`.
+
+## Using it
+
+On first launch MailCal reads the names of your Chrome profiles from Chrome's
+`Local State` file and creates a matching profile for each, so links land in the right
+one. Nothing is loaded for a profile until you open it. Add, remove and switch
+profiles from the **Profiles** menu, which is also where you choose Gmail or Hostinger
+for the selected profile.
+
+For notifications, allow them when macOS asks, then turn on desktop notifications in
+the mail site's own settings.
+
+## Memory
+
+The pages are what cost memory, not the app: a Gmail inbox can take several hundred
+megabytes. MailCal keeps that down in two ways.
+
+- **Views you leave are closed.** A Mail or Calendar view you haven't looked at for 15
+  minutes is shut down and reloads when you return. The same goes for the view on
+  screen once the window has been closed or minimised that long. Anything typed there and not yet
+  saved by the site is lost, as it would be on closing a browser tab.
+- **Background checking doesn't load inboxes.** For Gmail profiles with no page open,
+  MailCal asks Gmail's small unread feed once a minute, in a hidden script-less view
+  that is discarded straight away. That gives the unread count and a notification for
+  new mail. Hostinger has no such feed, so a Hostinger inbox stays open instead.
+
+Turn off **Profiles → Check All Profiles in Background** to stop background checking
+altogether. Only profiles you have opened yourself are ever checked.
+
+## Things to know before you rely on it
+
+- **Sign-in is password plus 2-step verification, not passkeys.** Passkeys do not work
+  in an embedded web view, so on Google's sign-in page MailCal reports them as
+  unavailable and the page falls back to a password. That is a weaker sign-in than a
+  passkey.
+- **It identifies itself as Safari.** Google discourages signing in from embedded web
+  views. This may stop working without notice.
+- **It is not sandboxed, and the build is ad-hoc signed and not notarised.** Build it
+  yourself from source you have read.
+- **It injects a script into every page and frame it loads.** On Google's sign-in page
+  the script hides passkey support. On Google pages it dismisses the "Choose Chrome"
+  prompt by pressing its "Don't switch" button. On the mail and calendar pages it forwards notifications and reports the
+  account photo's address. Only the mail and calendar pages themselves can send
+  messages to the app.
+- **Account photos are fetched by the app.** A Google photo is requested only from
+  Google's photo hosts, with that profile's cookies for that host; a Hostinger photo
+  is requested from Gravatar with no cookies. Redirects are refused.
+- **A page can leave the mail site inside the app.** Redirects are followed so company
+  sign-in pages work, which means a view can end up on another site. When it does, the
+  window title shows that site's name. Check it before typing a password.
+- **Use one Google account per profile.** Background checking asks about the first
+  signed-in Google account in a profile, so adding a second account inside one profile
+  gives the wrong unread count. Make a separate profile instead.
+- **Notification permission is for the whole app**, not per profile.
+- **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
+  view is lost.
+- **If Gmail's unread feed isn't available for an account**, MailCal falls back to
+  keeping that inbox open in the background.
+- **Some features read the page's English wording and current layout**: the unread
+  count, the account photo, and the prompt dismissal. They can break when the sites
+  change.
+
+## Where your data lives
+
+MailCal has no server and no analytics. Beyond what the mail and calendar pages do
+themselves, the app makes two kinds of request of its own: the account photo, and the
+Gmail unread feed described above.
+
+Profiles and settings are in the app's preferences (`local.mailcal`), sign-in data is
+in WebKit's per-profile stores, and cached account photos are in
+`~/Library/Application Support/MailCal/avatars`.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
