@@ -58,7 +58,7 @@ On first launch MailCal reads the names of your Chrome profiles from Chrome's
 one. Nothing is loaded for a profile until you open it. Add, rename, remove and
 switch profiles from the **Profiles** menu, which is also where you choose Gmail or
 Hostinger for the selected profile. Right-clicking a profile in the sidebar renames or
-removes that one without opening it.
+removes that one without opening it, and dragging a profile up or down reorders them.
 
 For notifications, allow them when macOS asks, then turn on desktop notifications in
 the mail site's own settings.

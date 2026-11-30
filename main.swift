@@ -373,6 +373,19 @@ final class FlippedView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         menuAt?(convert(event.locationInWindow, from: nil)) ?? super.menu(for: event)
     }
+    /// Takes over presses in this view, when set.
+    var pressed: ((NSEvent) -> Void)?
+    override func mouseDown(with event: NSEvent) {
+        if let pressed { pressed(event) } else { super.mouseDown(with: event) }
+    }
+}
+
+/// A profile's picture in the sidebar. The sidebar follows its presses itself, so it can
+/// be dragged as well as clicked.
+final class AvatarButton: NSButton {
+    override func mouseDown(with event: NSEvent) {
+        withExtendedLifetime(self) { superview?.mouseDown(with: event) }  // a drag rebuilds the sidebar
+    }
 }
 
 /// Crops whatever `draw` paints into a circle.
@@ -598,6 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         railScroll.automaticallyAdjustsContentInsets = false
         railScroll.documentView = rail
         rail.menuAt = { [unowned self] point in self.profileMenu(at: point) }
+        rail.pressed = { [unowned self] event in self.trackProfile(event) }
         railScroll.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(railScroll)
         container.wantsLayer = true
@@ -843,7 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     }
                 }
 
-                let avatar = NSButton(image: avatarImage(p, index: i), target: self, action: #selector(pickProfileButton(_:)))
+                let avatar = AvatarButton(image: avatarImage(p, index: i), target: self, action: #selector(pickProfileButton(_:)))
                 avatar.tag = i
                 avatar.isBordered = false
                 avatar.imageScaling = .scaleProportionallyUpOrDown
@@ -985,6 +999,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             menu.addItem(entry)
         }
         return menu
+    }
+
+    /// Follows a press on a profile in the sidebar. A click selects the profile; a drag
+    /// reorders it, moving it each time the pointer crosses into a neighbour's place.
+    func trackProfile(_ event: NSEvent) {
+        let start = rail.convert(event.locationInWindow, from: nil)
+        guard var at = profileRows.firstIndex(where: { $0.contains(start) }), profiles.indices.contains(at) else { return }
+        var dragged = false
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]), next.type != .leftMouseUp {
+            let y = rail.convert(next.locationInWindow, from: nil).y
+            if !dragged {
+                guard abs(y - start.y) > 4 else { continue }
+                dragged = true
+                NSCursor.closedHand.push()
+            }
+            let to = profileRows.firstIndex { y < $0.maxY } ?? profiles.count - 1
+            guard to != at else { continue }
+            let selected = profiles[current].id
+            profiles.insert(profiles.remove(at: at), at: to)
+            current = profiles.firstIndex { $0.id == selected } ?? current
+            at = to
+            rebuildSidebar()
+        }
+        guard dragged else { return pick(at) }
+        NSCursor.pop()
+        refreshProfileUI()
+        saveState()
     }
 
     // MARK: Account photos
@@ -1602,12 +1643,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: Actions
 
-    @objc func pickProfileButton(_ sender: NSButton) {
-        guard sender.tag < profiles.count else { return }
-        current = sender.tag
+    func pick(_ i: Int) {
+        guard profiles.indices.contains(i) else { return }
+        current = i
         if service.standalone { service = .mail }  // chats are their own entries, not a profile's view
         show()
     }
+    @objc func pickProfileButton(_ sender: NSButton) { pick(sender.tag) }
 
     @objc func pickTab(_ sender: NSButton) {
         guard sender.tag / 4 < profiles.count else { return }
@@ -1634,12 +1676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         show()
         refreshUnread()
     }
-    @objc func pickProfile(_ sender: NSMenuItem) {
-        guard profiles.indices.contains(sender.tag) else { return }
-        current = sender.tag
-        if service.standalone { service = .mail }  // chats are their own entries, not a profile's view
-        show()
-    }
+    @objc func pickProfile(_ sender: NSMenuItem) { pick(sender.tag) }
     @objc func reload() { currentTab?.reload() }
     @objc func back() { currentTab?.goBack() }
     @objc func forward() { currentTab?.goForward() }
