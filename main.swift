@@ -428,6 +428,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var opened: Set<String> = []              // profiles you have opened at least once (saved)
     var feedViews: [UUID: FeedView] = [:]     // feed checks in flight
     let idleLimit: TimeInterval = 15 * 60     // a view unseen for this long is closed
+    /// Pages with no cheap feed (chats, Hostinger mail) are not kept loaded. Each is
+    /// opened out of sight for a short burst every few minutes to read its count.
+    let burstEvery: TimeInterval = 5 * 60
+    let burstLength: TimeInterval = 45
+    var lastBurst: [String: Date] = [:]       // by view key
+    var bursting: Set<String> = []            // views open only for a check
+    var burstSeen: [String: Int] = [:]        // the latest count a burst has read
     var housekeeping: Timer?
     var lastInput = Date.distantPast          // your last click or keypress in the page area
     var lastOutside = Date.distantPast        // when a page was last allowed to reach outside the app
@@ -1149,6 +1156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let p = profiles[current]
         if service.standalone, !p.chats.contains(service) { service = .mail }
         let active = tab(p, service)
+        bursting.remove(key(p, service))  // a view you open is yours, not a check's
         for t in tabs.values { t.isHidden = t !== active }
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
         if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
@@ -1387,15 +1395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // then swaps in "Someone messaged you", which says nothing about the count.
             // Messages is counted from the page itself, so its title is only a bonus.
             guard tab.url?.host?.lowercased() == tab.service.host, let title = tab.title, !title.isEmpty else { return }
-            let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
             if let match = title.firstMatch(of: #/^\((\d+)\+?\)/#), let n = Int(match.1) {
-                textCounts[k] = min(n, maxUnread)
+                setCount(n, for: tab)
             } else if tab.service == .messenger, title.hasPrefix("Messenger") {
-                textCounts[k] = 0
-            } else {
-                return
+                setCount(0, for: tab)
             }
-            return refreshUnread()
+            return
         }
         guard tab.service == .mail, let title = tab.title,
               tab.url?.host?.lowercased() == tab.provider.host(.mail) else { return }
@@ -1407,7 +1412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // Hostinger leads its title with the count, as in "(12) Inbox - you@example.com".
             // Anchored to the start so a number in a message's subject is never mistaken for it.
             guard !title.isEmpty else { return }
-            unreadCounts[tab.profileID] = min(title.firstMatch(of: #/^\((\d+)\)/#).flatMap { Int($0.1) } ?? 0, maxUnread)
+            return setCount(title.firstMatch(of: #/^\((\d+)\)/#).flatMap { Int($0.1) } ?? 0, for: tab)
         }
         refreshUnread()
     }
@@ -1424,26 +1429,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         for (k, t) in Array(tabs) {
             let idle = t === currentTab ? unseen : now.timeIntervalSince(t.lastActive) > idleLimit
             guard idle else { continue }
-            // An inbox that is the only way to learn its unread count stays open while
-            // background checking is on: Hostinger always, Gmail only if its feed is unavailable.
-            if t.service == .mail, backgroundCheck, t.provider != .google || feedUnsupported.contains(t.profileID) { continue }
-            // Texts can only announce themselves from an open page.
-            if t.service.standalone, backgroundCheck { continue }
+            if bursting.contains(k) { continue }  // a check in progress ends itself
             close(t, key: k)
         }
         guard backgroundCheck else { return }
-        // Texts are only counted and announced by an open page, so keep one loaded.
-        for p in profiles where opened.contains(p.id.uuidString) { for chat in p.chats { _ = tab(p, chat) } }
+        // One burst at a time, the longest-waiting view first, so checks never pile up.
+        var due: [(Profile, Service, Date)] = []
+        for p in profiles where opened.contains(p.id.uuidString) {
+            var wanted = p.chats
+            if !signedOut.contains(p.id), p.kind != .google || feedUnsupported.contains(p.id) { wanted.append(.mail) }
+            for s in wanted where tabs[key(p, s)] == nil {
+                let last = lastBurst[key(p, s)] ?? .distantPast
+                if now.timeIntervalSince(last) >= burstEvery { due.append((p, s, last)) }
+            }
+        }
+        if bursting.isEmpty, let next = due.min(by: { $0.2 < $1.2 }) { burst(next.0, next.1) }
         // Only profiles you have opened yourself are checked: one imported from Chrome
         // and never used causes no requests at all. A profile found signed out is left
         // alone until you open it again.
         for p in profiles where tabs[key(p, .mail)] == nil && opened.contains(p.id.uuidString) && !signedOut.contains(p.id) {
-            if p.kind == .google, !feedUnsupported.contains(p.id) {
-                checkFeed(p)
-            } else {
-                _ = tab(p, .mail)
+            if p.kind == .google, !feedUnsupported.contains(p.id) { checkFeed(p) }
+        }
+    }
+
+    /// Loads a view out of sight just long enough to read its unread count, then closes it.
+    func burst(_ p: Profile, _ s: Service) {
+        let k = key(p, s)
+        guard tabs[k] == nil else { return }
+        bursting.insert(k)
+        burstSeen[k] = nil
+        lastBurst[k] = Date()
+        let view = tab(p, s)
+        DispatchQueue.main.asyncAfter(deadline: .now() + burstLength) { [weak self, weak view] in
+            guard let self, let view, self.bursting.remove(k) != nil, self.tabs[k] === view else { return }
+            self.close(view, key: k)
+            guard let seen = self.burstSeen.removeValue(forKey: k) else { return }
+            let before = s == .mail ? self.unreadCounts[p.id] : self.textCounts[k]
+            if s == .mail { self.unreadCounts[p.id] = seen } else { self.textCounts[k] = seen }
+            self.refreshUnread()
+            // A page opened afresh doesn't announce what arrived while it was closed.
+            if let before, seen > before, let owner = self.profiles.first(where: { $0.id == p.id }) {
+                self.notify(id: "\(p.id.uuidString)|\(s.rawValue)|burst.\(Int(Date().timeIntervalSince1970))",
+                            title: s == .mail ? "New mail" : "New in \(s.label)",
+                            body: "\(seen) unread", subtitle: self.profiles.count > 1 ? owner.name : nil)
             }
         }
+    }
+
+    /// Records a count a page reported. A view open only for a check holds its reading
+    /// until the check ends, so a half-loaded page never flickers the badge.
+    func setCount(_ n: Int, for tab: Tab) {
+        let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
+        let n = max(0, min(n, maxUnread))
+        if bursting.contains(k) { burstSeen[k] = n; return }
+        if tab.service == .mail { unreadCounts[tab.profileID] = n } else { textCounts[k] = n }
+        refreshUnread()
     }
 
     /// Asks Gmail's small unread feed how many messages are waiting, by loading it in a
@@ -1596,7 +1636,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     @objc func toggleBackground() {
         backgroundCheck.toggle()
-        if !backgroundCheck { for view in Array(feedViews.values) { endFeed(view) } }  // stop checks in flight
+        if !backgroundCheck {  // stop checks in flight
+            for view in Array(feedViews.values) { endFeed(view) }
+            for k in bursting { if let t = tabs[k] { close(t, key: k) } }
+        }
         refreshProfileUI()
         housekeep()
     }
@@ -1643,6 +1686,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tab.configuration.userContentController.removeScriptMessageHandler(forName: "mailcal")
         tab.removeFromSuperview()
         tabs.removeValue(forKey: k)
+        bursting.remove(k)
+        lastBurst[k] = Date()  // the next check waits a full interval from now
         if tab.service == .mail, tab.provider == .google, let seen = titleCounts.removeValue(forKey: tab.profileID) {
             calibrating[tab.profileID] = (seen, nil)
         }
@@ -1842,8 +1887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if type == "texts" {
             if message.frameInfo.isMainFrame, tab.service == .messages, origin.host == Service.messages.host,
                let count = body["count"] as? Int {
-                textCounts["\(tab.profileID.uuidString)/\(tab.service.rawValue)"] = max(0, min(count, maxUnread))
-                refreshUnread()
+                setCount(count, for: tab)
             }
             return
         }

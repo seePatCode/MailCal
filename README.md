@@ -21,8 +21,7 @@ Hostinger.
 - **Text messages, if you want them.** Turn on **Profiles → Show Messages** for a
   Google profile and the sidebar gains a Messages entry for Google Messages
   (`messages.google.com`), with its own unread count, which you pair with your
-  Android phone. That view stays open while background checking is on, so new texts
-  can notify you and be counted.
+  Android phone. It is checked every few minutes while closed (see Memory).
 - **Facebook Messenger, likewise.** **Profiles → Show Messenger** adds an entry for
   `messenger.com`, signed in separately inside that profile, with the unread count
   taken from the page's title.
@@ -72,10 +71,12 @@ megabytes. MailCal keeps that down in two ways.
   minutes is shut down and reloads when you return. The same goes for the view on
   screen once the window has been closed or minimised that long. Anything typed there and not yet
   saved by the site is lost, as it would be on closing a browser tab.
-- **Background checking doesn't load inboxes.** For Gmail profiles with no page open,
-  MailCal asks Gmail's small unread feed once a minute, in a hidden script-less view
-  that is discarded straight away. That gives the unread count and a notification for
-  new mail. Hostinger has no such feed, so a Hostinger inbox stays open instead.
+- **Background checking doesn't keep pages loaded.** For Gmail profiles with no page
+  open, MailCal asks Gmail's small unread feed once a minute, in a hidden script-less
+  view that is discarded straight away. Hostinger mail, Messages and Messenger have no
+  such feed, so each is opened out of sight for about 45 seconds every five minutes,
+  one at a time, to read its unread count, then closed. A new message there can
+  therefore show up to five minutes late, announced by its count only.
 
 Turn off **Profiles → Check All Profiles in Background** to stop background checking
 altogether. Only profiles you have opened yourself are ever checked.
@@ -108,7 +109,7 @@ altogether. Only profiles you have opened yourself are ever checked.
 - **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
   view is lost.
 - **If Gmail's unread feed isn't available for an account**, MailCal falls back to
-  keeping that inbox open in the background.
+  opening that inbox briefly every few minutes instead.
 - **Some features read the page's English wording and current layout**: the unread
   count, the account photo, and the prompt dismissal. They can break when the sites
   change.
