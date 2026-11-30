@@ -12,6 +12,7 @@ struct Profile: Codable {
     var messages: Bool?  // show Google Messages (texts) for this profile
     var messenger: Bool?  // show Facebook Messenger, kept in this profile's storage
     var provider: Provider?  // nil means Google, so profiles saved before this existed still load
+    var hideUnread: Bool?  // leave this profile's unread mail out of the sidebar, menu and Dock counts
     var kind: Provider { provider ?? .google }
     /// Messages is Google's, opt-in per profile, and gets its own entry in the sidebar.
     var hasTexts: Bool { kind == .google && messages == true }
@@ -798,7 +799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.windowsMenu = win
     }
 
-    func unread(_ p: Profile) -> Int { unreadCounts[p.id] ?? 0 }
+    func unread(_ p: Profile) -> Int { p.hideUnread == true ? 0 : unreadCounts[p.id] ?? 0 }
 
     func profileLabel(_ p: Profile) -> String {
         let n = unread(p)
@@ -994,7 +995,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func profileMenu(at point: NSPoint) -> NSMenu? {
         guard let i = profileRows.firstIndex(where: { $0.contains(point) }), profiles.indices.contains(i) else { return nil }
         let menu = NSMenu()
-        for entry in [item("Rename…", #selector(renameProfile(_:))), item("Remove…", #selector(removeProfile(_:)))] {
+        let counting = item("Show Unread Count", #selector(toggleUnread(_:)))
+        counting.state = profiles[i].hideUnread == true ? .off : .on
+        for entry in [counting, .separator(), item("Rename…", #selector(renameProfile(_:))), item("Remove…", #selector(removeProfile(_:)))] {
             entry.representedObject = i
             menu.addItem(entry)
         }
@@ -1133,6 +1136,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         serviceItem.submenu = services
         profilesMenu.addItem(serviceItem)
+        let counting = item("Show Unread Count for \(profiles[current].name)", #selector(toggleUnread(_:)))
+        counting.state = profiles[current].hideUnread == true ? .off : .on
+        profilesMenu.addItem(counting)
         for chat in [Service.messages, .messenger] where chat == .messenger || profiles[current].kind == .google {
             let entry = item("Show \(chat.label) for \(profiles[current].name)", #selector(toggleChat(_:)), tag: chat.rawValue)
             entry.state = profiles[current].chats.contains(chat) ? .on : .off
@@ -1677,6 +1683,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         refreshUnread()
     }
     @objc func pickProfile(_ sender: NSMenuItem) { pick(sender.tag) }
+    /// Shows or hides the unread mail count of the profile a sidebar right-click named, or
+    /// of the current one from the menu bar. Checking and notifications carry on either way.
+    @objc func toggleUnread(_ sender: NSMenuItem) {
+        let i = sender.representedObject as? Int ?? current
+        guard profiles.indices.contains(i) else { return }
+        profiles[i].hideUnread = profiles[i].hideUnread == true ? nil : true
+        refreshProfileUI()
+        refreshUnread()
+        saveState()
+    }
     @objc func reload() { currentTab?.reload() }
     @objc func back() { currentTab?.goBack() }
     @objc func forward() { currentTab?.goForward() }

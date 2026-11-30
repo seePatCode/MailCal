@@ -17,7 +17,9 @@ Hostinger.
 - **Profiles.** Each profile has its own isolated cookies and sign-in, so several
   accounts stay signed in side by side.
 - **Sidebar.** Every profile shows its account photo, an unread count, and buttons for
-  Mail and Calendar.
+  Mail and Calendar. Turn off **Show Unread Count** for an inbox you'd rather not be
+  counted, from the **Profiles** menu or by right-clicking the profile; it then adds
+  nothing to the sidebar, the menu or the Dock badge.
 - **Text messages, if you want them.** Turn on **Profiles → Show Messages** for a
   Google profile and the sidebar gains a Messages entry for Google Messages
   (`messages.google.com`), with its own unread count, which you pair with your
