@@ -55,9 +55,10 @@ open MailCal.app
 
 On first launch MailCal reads the names of your Chrome profiles from Chrome's
 `Local State` file and creates a matching profile for each, so links land in the right
-one. Nothing is loaded for a profile until you open it. Add, remove and switch
-profiles from the **Profiles** menu, which is also where you choose Gmail or Hostinger
-for the selected profile.
+one. Nothing is loaded for a profile until you open it. Add, rename, remove and
+switch profiles from the **Profiles** menu, which is also where you choose Gmail or
+Hostinger for the selected profile. Right-clicking a profile in the sidebar renames or
+removes that one without opening it.
 
 For notifications, allow them when macOS asks, then turn on desktop notifications in
 the mail site's own settings.

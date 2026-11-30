@@ -368,6 +368,11 @@ func xmlText(_ tag: String, in xml: String) -> String? {
 
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
+    /// Supplies the right-click menu for a point in this view, if there is one.
+    var menuAt: ((NSPoint) -> NSMenu?)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        menuAt?(convert(event.locationInWindow, from: nil)) ?? super.menu(for: event)
+    }
 }
 
 /// Crops whatever `draw` paints into a circle.
@@ -446,6 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     weak var lastShown: Tab?
     var appearanceObserver: NSKeyValueObservation?
     var sidebarPending = false
+    var profileRows: [NSRect] = []  // where each profile is drawn in the sidebar, for right-clicks
     var avatars: [UUID: NSImage] = [:]
     var avatarURLs: [String: String] = [:]
     let profilesMenu = NSMenu(title: "Profiles")
@@ -591,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         railScroll.hasVerticalScroller = false
         railScroll.automaticallyAdjustsContentInsets = false
         railScroll.documentView = rail
+        rail.menuAt = { [unowned self] point in self.profileMenu(at: point) }
         railScroll.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(railScroll)
         container.wantsLayer = true
@@ -817,6 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // Start below the traffic lights, which sit over the top of the sidebar.
         let chrome = (window.contentView?.bounds.height ?? 0) - window.contentLayoutRect.height
         var y = max(chrome, 28) + 8
+        profileRows = profiles.indices.map { NSRect(x: 0, y: y + CGFloat($0) * 106, width: w, height: 106) }
         sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
             for (i, p) in profiles.enumerated() {
                 let selected = i == current && !service.standalone
@@ -968,6 +976,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         rail.frame = NSRect(x: 0, y: 0, width: w, height: max(y + 44, railScroll.contentSize.height))
     }
 
+    /// The right-click menu for the profile drawn at a point in the sidebar.
+    func profileMenu(at point: NSPoint) -> NSMenu? {
+        guard let i = profileRows.firstIndex(where: { $0.contains(point) }), profiles.indices.contains(i) else { return nil }
+        let menu = NSMenu()
+        for entry in [item("Rename…", #selector(renameProfile(_:))), item("Remove…", #selector(removeProfile(_:)))] {
+            entry.representedObject = i
+            menu.addItem(entry)
+        }
+        return menu
+    }
+
     // MARK: Account photos
 
     /// A chat entry wears its page's own icon, fetched once from that service and cached
@@ -1080,7 +1099,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         profilesMenu.addItem(.separator())
         profilesMenu.addItem(item("Add Profile…", #selector(addProfile)))
-        profilesMenu.addItem(item("Remove Current Profile…", #selector(removeProfile)))
+        profilesMenu.addItem(item("Rename Current Profile…", #selector(renameProfile(_:))))
+        profilesMenu.addItem(item("Remove Current Profile…", #selector(removeProfile(_:))))
     }
 
     /// Updates unread counts in place (no menu rebuild, so open menus aren't disturbed).
@@ -1731,9 +1751,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         refreshUnread()
     }
 
-    @objc func removeProfile() {
-        guard profiles.count > 1 else { NSSound.beep(); return }
-        let p = profiles[current]
+    /// Renames the profile a sidebar right-click named, or the current one from the menu bar.
+    @objc func renameProfile(_ sender: NSMenuItem) {
+        let i = sender.representedObject as? Int ?? current
+        guard profiles.indices.contains(i) else { return }
+        let name = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        name.stringValue = profiles[i].name
+        let alert = NSAlert()
+        alert.messageText = "Rename “\(profiles[i].name)”"
+        alert.accessoryView = name
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = name
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let label = name.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !label.isEmpty else { return }
+        profiles[i].name = label
+        show()
+    }
+
+    /// Removes the profile a sidebar right-click named, or the current one from the menu bar.
+    @objc func removeProfile(_ sender: NSMenuItem) {
+        let i = sender.representedObject as? Int ?? current
+        guard profiles.count > 1, profiles.indices.contains(i) else { NSSound.beep(); return }
+        let p = profiles[i]
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Remove “\(p.name)”?"
@@ -1744,8 +1785,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         forgetAccount(p)
         deleteStore(p.id)
-        profiles.remove(at: current)
-        current = min(current, profiles.count - 1)
+        profiles.remove(at: i)
+        current = min(i < current ? current - 1 : current, profiles.count - 1)
         refreshProfileUI()
         show()
         refreshUnread()
