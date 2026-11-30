@@ -7,6 +7,8 @@ It is a thin shell around the system's WebKit: one Swift file, no bundled browse
 engine, and a binary of a few hundred kilobytes. It supports Gmail with Google
 Calendar, and Hostinger mail with Hostinger calendar.
 
+![MailCal showing a Gmail inbox, with profiles, Messages and Messenger in the sidebar](screenshot.png)
+
 MailCal is a personal project. It is not affiliated with or endorsed by Google or
 Hostinger.
 
