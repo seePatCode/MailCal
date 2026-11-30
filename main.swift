@@ -237,6 +237,28 @@ let pageScript = """
       if (items.length && n !== lastTexts) { lastTexts = n; post({ type: 'texts', id: 'texts', count: n }); }
     }, 3000);
   }
+  if (window.top === window && host === 'mail.google.com') {
+    // The page title only carries the unread count on the inbox list. The Inbox link in
+    // the side menu is labelled "Inbox 3 unread" on every view, so read it there too and
+    // the count follows along while a message is open.
+    var lastInbox = -1;
+    setInterval(function () {
+      var links = document.querySelectorAll('a[href$="#inbox"][aria-label]');
+      for (var i = 0; i < links.length; i++) {
+        var m = /^Inbox(?: ([0-9,]+) unread)?$/.exec(links[i].getAttribute('aria-label').trim());
+        if (!m) continue;
+        var n = m[1] ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
+        if (!m[1]) {
+          // Some layouts keep the number out of the label, in a counter beside the link.
+          var row = links[i].closest('.aim') || links[i].parentElement, badge = row && row.querySelector('.bsU');
+          var shown = badge ? (badge.textContent || '').replace(/,/g, '').trim() : '';
+          if (/^[0-9]+$/.test(shown)) n = parseInt(shown, 10);
+        }
+        if (n !== lastInbox) { lastInbox = n; post({ type: 'unread', id: 'unread', count: n }); }
+        return;
+      }
+    }, 2000);
+  }
   if (window.top === window && !isChat) {
     var looks = 0;
     var lookForPhoto = function () {
@@ -1981,6 +2003,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if type == "texts" {
             if message.frameInfo.isMainFrame, tab.service == .messages, origin.host == Service.messages.host,
                let count = body["count"] as? Int {
+                setCount(count, for: tab)
+            }
+            return
+        }
+        if type == "unread" {
+            if message.frameInfo.isMainFrame, tab.service == .mail, tab.provider == .google,
+               origin.host == Provider.google.host(.mail), let count = body["count"] as? Int {
                 setCount(count, for: tab)
             }
             return
