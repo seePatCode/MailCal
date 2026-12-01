@@ -32,7 +32,8 @@ Hostinger.
   Chrome isn't installed, your default browser is used. Redirects, such as a company
   single sign-on page, stay inside the app.
 - **Notifications.** Web notifications from the mail and calendar pages are forwarded
-  to native macOS notifications.
+  to native macOS notifications. Turn off **MailCal → Play Notification Sound** to
+  keep the banners but lose the sound.
 - **Default mail app.** MailCal can register for `mailto:` links. For a Gmail profile
   it opens a filled-in compose window; for a Hostinger profile it only brings the
   mailbox forward, because Hostinger has no address that starts a message.

@@ -507,6 +507,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         set { UserDefaults.standard.set(newValue, forKey: "background") }
     }
 
+    /// Whether a notification plays the alert sound. Off, the banners still appear.
+    var notificationSound: Bool {
+        get { UserDefaults.standard.object(forKey: "sound") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "sound") }
+    }
+
     // MARK: Launch
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -772,6 +778,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let app = NSMenu()
         app.addItem(item("Make MailCal the Default Mail App", #selector(makeDefaultMailApp)))
         app.addItem(item("Send Test Notification", #selector(testNotification)))
+        let sound = item("Play Notification Sound", #selector(toggleSound(_:)))
+        sound.state = notificationSound ? .on : .off
+        app.addItem(sound)
         app.addItem(.separator())
         app.addItem(item("Hide MailCal", #selector(NSApplication.hide(_:)), "h", mine: false))
         app.addItem(item("Quit MailCal", #selector(NSApplication.terminate(_:)), "q", mine: false))
@@ -2045,11 +2054,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             content.title = title
             content.body = body
             if let subtitle { content.subtitle = subtitle }
-            content.sound = .default
+            if self.notificationSound { content.sound = .default }
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
                 if let error { NSLog("MailCal: couldn't post notification (%@)", error.localizedDescription) }
             }
         }
+    }
+
+    @objc func toggleSound(_ sender: NSMenuItem) {
+        notificationSound.toggle()
+        sender.state = notificationSound ? .on : .off
     }
 
     @objc func testNotification() {
