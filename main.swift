@@ -1028,8 +1028,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let menu = NSMenu()
         let counting = item("Show Unread Count", #selector(toggleUnread(_:)))
         counting.state = profiles[i].hideUnread == true ? .off : .on
-        for entry in [counting, .separator(), item("Rename…", #selector(renameProfile(_:))), item("Remove…", #selector(removeProfile(_:)))] {
-            entry.representedObject = i
+        let links = NSMenuItem(title: "Links Open In", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        let chrome = chromeProfiles()
+        let saved = profiles[i].chromeDir
+        for (dir, title) in [(String?.none, "Last-Used Chrome Window")] + chrome.map({ (Optional($0.dir), $0.name) }) {
+            let choice = item(title, #selector(setLinkProfile(_:)))
+            choice.representedObject = [i, dir ?? ""] as [Any]
+            choice.state = saved == dir ? .on : .off
+            choices.addItem(choice)
+        }
+        if let saved, !chrome.isEmpty, !chrome.contains(where: { $0.dir == saved }) {
+            let missing = item("\(saved) (no longer in Chrome)", nil)
+            missing.state = .on
+            missing.isEnabled = false
+            choices.addItem(missing)
+        }
+        links.submenu = choices
+        for entry in [counting, links, .separator(), item("Rename…", #selector(renameProfile(_:))), item("Remove…", #selector(removeProfile(_:)))] {
+            if entry !== links { entry.representedObject = i }
             menu.addItem(entry)
         }
         return menu
@@ -1724,6 +1741,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         refreshUnread()
         saveState()
     }
+    /// Sets which Chrome profile a profile's links open in; empty means the last-used window.
+    @objc func setLinkProfile(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [Any], let i = pair.first as? Int,
+              let dir = pair.last as? String, profiles.indices.contains(i) else { return }
+        profiles[i].chromeDir = dir.isEmpty ? nil : dir
+        saveState()
+    }
     @objc func reload() { currentTab?.reload() }
     @objc func back() { currentTab?.goBack() }
     @objc func forward() { currentTab?.goForward() }
@@ -2138,8 +2162,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             NSWorkspace.shared.open(url)  // no Chrome: fall back to the default browser
             return
         }
+        // Chrome makes a brand-new, signed-out profile for a directory it doesn't have,
+        // so a profile that was deleted or renamed in Chrome falls back to the last-used
+        // window. If Chrome's list can't be read, trust the saved choice.
+        let known = chromeProfiles().map(\.dir)
         if let dir = profiles.first(where: { $0.id == tab.profileID })?.chromeDir,
-           !dir.isEmpty, !dir.contains("/"), !dir.contains(".."), !dir.hasPrefix("-") {
+           !dir.isEmpty, !dir.contains("/"), !dir.contains(".."), !dir.hasPrefix("-"),
+           known.isEmpty || known.contains(dir) {
             let p = Process()
             p.executableURL = chrome.appendingPathComponent("Contents/MacOS/Google Chrome")
             p.arguments = ["--profile-directory=\(dir)", url.absoluteString]
