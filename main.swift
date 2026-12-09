@@ -2227,6 +2227,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             endFeed(feed)
             return decisionHandler(.cancel)
         }
+        // Gmail's download button fetches the file with "Content-Disposition: attachment",
+        // often in a hidden frame. WebKit can show a PDF, so without this it would quietly
+        // render it there and nothing would be saved.
+        let disposition = (response.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+        if disposition.hasPrefix("attachment") { return decisionHandler(.download) }
         decisionHandler(response.canShowMIMEType ? .allow : .download)
     }
 
