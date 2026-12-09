@@ -7,6 +7,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 [ -f icon/AppIcon.icns ] && cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-swiftc -O -o "$APP/Contents/MacOS/MailCal" main.swift
+# Match LSMinimumSystemVersion in Info.plist; newer toolchains otherwise target their own macOS.
+swiftc -O -target "$(uname -m)-apple-macos14.0" -o "$APP/Contents/MacOS/MailCal" main.swift
 codesign --force --sign - "$APP"
 echo "Built $APP"
