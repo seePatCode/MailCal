@@ -1596,6 +1596,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               if (el.isContentEditable && (el.textContent.trim() || el.querySelector('img,video'))) return false;
               if (el.tagName === 'TEXTAREA' && el.value) return false;
               if (el.tagName !== 'INPUT' || el.type === 'hidden') continue;
+              // Gmail writes navigation state to a hidden text input on clean inboxes.
+              if (doc === document && location.origin === 'https://mail.google.com' &&
+                  el.type === 'text' && el.id === 'hist_state' && el.name === 'hist_state' &&
+                  !el.form && getComputedStyle(el).display === 'none') continue;
               if (['checkbox','radio'].includes(el.type) ? el.checked !== el.defaultChecked :
                   el.value !== el.defaultValue || (el.type === 'password' && el.value)) return false;
             }
@@ -1770,8 +1774,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 return
             }
         }
-        unreadCounts[id] = min(count, maxUnread)
-        refreshUnread()
+        let displayed = min(count, maxUnread)
+        if unreadCounts[id] != displayed {
+            unreadCounts[id] = displayed
+            refreshUnread()
+        }
 
         // Notify about messages that weren't in the feed last time. The first look after
         // an inbox closes only takes note of what's there, so nothing is announced twice.

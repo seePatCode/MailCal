@@ -6,7 +6,7 @@ subject.service = .calendar
 func spin(_ seconds: Double) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
 }
-func addView(_ name: String, _ age: Double, _ html: String) {
+func addView(_ name: String, _ age: Double, _ html: String, baseURL: URL? = nil) {
     let profile = Profile(id: UUID(), name: name)
     subject.profiles.append(profile)
     let config = WKWebViewConfiguration()
@@ -16,7 +16,7 @@ func addView(_ name: String, _ age: Double, _ html: String) {
     view.service = .calendar
     view.lastActive = Date().addingTimeInterval(-age)
     subject.tabs[subject.key(profile, .calendar)] = view
-    view.loadHTMLString("<!doctype html><body>" + html, baseURL: nil)
+    view.loadHTMLString("<!doctype html><body>" + html, baseURL: baseURL)
 }
 func ready() {
     let deadline = Date().addingTimeInterval(20)
@@ -74,6 +74,28 @@ spin(1)
 expect(!retained().contains("selected"), "hidden window did not expire")
 print("PASS WebKit lifecycle")
 
+// Inline HTML only. Give the fixture Gmail's origin without fetching a page.
+let inbox = URL(string: "https://mail.google.com/")
+let historyField = """
+<input type=text id=hist_state name=hist_state style="display:none">
+<script>document.querySelector('input').value='inbox'</script>
+"""
+addView("navigation", 1000, historyField, baseURL: inbox)
+addView("compose", 1000, historyField + "<textarea>unsent</textarea>", baseURL: inbox)
+addView("otherSite", 1000, historyField)
+addView("visible", 1000, historyField.replacingOccurrences(of: "display:none", with: ""), baseURL: inbox)
+addView("otherInput", 1000, historyField.replacingOccurrences(of: "hist_state", with: "subject"), baseURL: inbox)
+addView("form", 1000, "<form>" + historyField + "</form>", baseURL: inbox)
+addView("frameInput", 1000, "<iframe srcdoc='" + historyField.replacingOccurrences(of: "'", with: "&#39;") + "'></iframe>", baseURL: inbox)
+ready()
+subject.trimViews()
+spin(1)
+expect(!retained().contains("navigation"), "Gmail history state pinned an idle inbox")
+for name in ["compose", "otherSite", "visible", "otherInput", "form", "frameInput"] {
+    expect(retained().contains(name), "lost protected field in " + name)
+}
+print("PASS Gmail history and editor protection")
+
 // A virtual clock makes the retry budget deterministic.
 let start = Date(timeIntervalSince1970: 0)
 var retry = FeedRetry()
@@ -108,6 +130,16 @@ expect(subject.feedRetries[id]?.delay == 900 && subject.feedRetries.count == 1, 
 expect(subject.unreadCounts[id] == 12 && subject.feedStrikes[id] == nil, "lost count on outage")
 subject.feedArrived(id, status: 200, xml: "<fullcount>7</fullcount>")
 expect(subject.unreadCounts[id] == 7 && subject.feedRetries.isEmpty, "recovery")
+
+// A periodic check with the same total can contain a different set of entries.
+// Refresh the feed baseline, but don't rebuild the whole sidebar.
+subject.sidebarPending = false
+subject.feedSeen[id] = ["no-longer-unread"]
+subject.feedArrived(id, status: 200, xml: "<fullcount>7</fullcount>")
+expect(!subject.sidebarPending, "unchanged Gmail count redrew the sidebar")
+expect(subject.feedSeen[id]?.isEmpty == true, "unchanged count skipped the feed entries")
+subject.feedArrived(id, status: 200, xml: "<fullcount>8</fullcount>")
+expect(subject.sidebarPending && subject.unreadCounts[id] == 8, "changed count did not refresh")
 for _ in 0..<3 { subject.feedArrived(id, status: 415, xml: "") }
 expect(subject.feedUnsupported.contains(id), "unsupported feed fallback")
 subject.feedArrived(id, status: 401, xml: "")

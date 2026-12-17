@@ -21,6 +21,8 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | One account offline for a simulated hour | 60 scheduled attempts at one-minute intervals | 7 attempts with immediate failures, delays capped at 15 minutes, last count preserved |
 | Healthy feed after failure | Regular polling | Reset delay on success, retain unsupported-feed fallback and sign-out handling |
 | Stable Gmail inbox link | 30 document searches in 30 ticks | 1 search, same sequence of 3, 1234, 6 and 0 including sidebar replacement |
+| Gmail history state | Internal navigation input kept clean inboxes alive | Expire the clean inbox and preserve all six editor and lookalike cases |
+| Equal feed totals | Rebuilt the sidebar every time | Process new feed entries, redraw only when the count changes |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence
@@ -30,7 +32,27 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 - The initial Gmail fixture reported 30 searches and correct counts. Caching a connected link reduced the searches to one. Replacing the node still updated the count.
 - Review found asynchronous closure could skip the initial Gmail feed snapshot for one tick. The close callback now runs the same eligibility checks as the timer.
 
-## Limits and follow-up measurements
+## Measuring the running app
+
+On macOS, run `python3 verification/measure.py 120` while exactly one MailCal
+instance is running. The optional argument is the number of seconds. The
+sampler reads one snapshot per second and prints aggregate results. It does
+not read browser data, change the app or write logs.
+
+- Physical footprint includes MailCal and its WebKit helpers. A cached process
+  may outlive its tab. Use a settled sample after a cleanup.
+- CPU is average processor time per wall second. One busy core is 100%.
+- The energy counter reports average attributed power over the interval.
+  Screen, radio, other apps and battery condition affect actual battery life.
+  Use the same power source, window visibility and background settings in a
+  comparison. Interrupt wakeups help track background activity.
+
+This developer tool uses the private [XNU resource coalition](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
+interface. Counter layouts can change across macOS releases. The sampler
+checks for the expected layout and stops on missing or incompatible data.
+The app has no dependency on this tool.
+
+## Field comparison
 
 The tests invoke the pressure handler directly and count entries in the live tab
 dictionary. They do not measure WebKit process reclamation, system pressure
@@ -40,6 +62,12 @@ Record aggregate memory of MailCal and its WebKit processes after two and
 sixteen minutes, idle CPU, and time to first usable content on each return.
 Run three times and compare medians. Check notification delay and draft survival
 before tightening the budget. Avoid logging subjects, account IDs or cookies.
+
+For a faster diagnostic, advance only the background tabs' last-active times
+in a temporary build, run the production cleanup, and let WebKit settle before
+sampling. Label these results as accelerated. Keep new page loads separate from
+switches to pages already in memory. Measure the time to an interactive control,
+since navigation completion alone can precede inbox rendering.
 
 ## Research behind the loop
 
