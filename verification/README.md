@@ -1,0 +1,51 @@
+# MailCal performance scorecard
+
+Run `./verification/run.sh` from a macOS desktop with the Xcode command line tools.
+The [agent loop](../AGENTS.md) controls diagnosis and repair. The shell script
+grades the current change and exits nonzero on failure. It runs no external AI
+service. It builds an isolated copy, checks the signature and plist, compiles
+the app with a test entry point and runs three fresh processes. Fixtures use
+WebKit HTML strings, synthetic profiles and simulated feed responses.
+
+## Acceptance criteria
+
+The starting point was local main at 495d419 with local Messenger changes. The release checks also run against the synchronized upstream code without those local edits.
+Each target is a tradeoff chosen for the fixture, not a universal optimum.
+
+| Outcome | Starting behavior | Required result |
+|---|---|---|
+| Ten clean pages, nine inactive for 91–99 seconds | 10 retained | Selected and two most recent retained |
+| Pressure handler | No pressure response | Only selected clean page remains, even after switching during inspection |
+| Expired editors | Both initial draft fixtures lost | Preserve rich text, textarea, edited input, changed select and a same-origin frame draft |
+| Hidden window | Timed closure | Reopening cancels pending closure, a still-hidden clean selection expires |
+| One account offline for a simulated hour | 60 scheduled attempts at one-minute intervals | 7 attempts with immediate failures, delays capped at 15 minutes, last count preserved |
+| Healthy feed after failure | Regular polling | Reset delay on success, retain unsupported-feed fallback and sign-out handling |
+| Stable Gmail inbox link | 30 document searches in 30 ticks | 1 search, same sequence of 3, 1234, 6 and 0 including sidebar replacement |
+| Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
+
+## Iterations and evidence
+
+- The original lifecycle failed the clean-page budget and discarded the first two draft fixtures. Added recency, pressure and editor checks. Exercised reselection and reopening during asynchronous inspection.
+- Added per-profile retry delays and tested simulated outages, recovery and duplicate timeout callbacks. Timing uses a virtual clock. A real timer can fire later.
+- The initial Gmail fixture reported 30 searches and correct counts. Caching a connected link reduced the searches to one. Replacing the node still updated the count.
+- Review found asynchronous closure could skip the initial Gmail feed snapshot for one tick. The close callback now runs the same eligibility checks as the timer.
+
+## Limits and follow-up measurements
+
+The tests invoke the pressure handler directly and count entries in the live tab
+dictionary. They do not measure WebKit process reclamation, system pressure
+delivery, network traffic or signed-in providers. For a field comparison, use
+the same test accounts, Mac, power state and ten-view sequence on both builds.
+Record aggregate memory of MailCal and its WebKit processes after two and
+sixteen minutes, idle CPU, and time to first usable content on each return.
+Run three times and compare medians. Check notification delay and draft survival
+before tightening the budget. Avoid logging subjects, account IDs or cookies.
+
+## Research behind the loop
+
+[OpenAI’s evaluation guide](https://developers.openai.com/api/docs/guides/evaluation-best-practices)
+informed the explicit targets and regression cases.
+[Anthropic’s agent evaluation guidance](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+informed outcome checks and repeated trials.
+[OpenAI’s harness engineering report](https://openai.com/index/harness-engineering/)
+informed the diagnostic, repair and review passes.

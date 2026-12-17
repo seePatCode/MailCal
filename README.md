@@ -71,16 +71,20 @@ the mail site's own settings.
 The pages are what cost memory, not the app: a Gmail inbox can take several hundred
 megabytes. MailCal keeps that down in two ways.
 
-- **Views you leave are closed.** A Mail or Calendar view you haven't looked at for 15
-  minutes is shut down and reloads when you return. The same goes for the view on
-  screen once the window has been closed or minimised that long. Anything typed there and not yet
-  saved by the site is lost, as it would be on closing a browser tab.
+- **Recent views stay ready.** At each minute check MailCal keeps the selected
+  view and two recent views. Older views get at least a minute before closing.
+  Under memory pressure even recent background views may close. The idle limit
+  is 15 minutes, including the selection in a closed or minimised window.
+  MailCal skips loading pages and checks for common draft fields and playing
+  media before closing. Custom editors, uploads and cross-origin frames can hide
+  unsaved work. Save important changes before switching.
 - **Background checking doesn't keep pages loaded.** For Gmail profiles with no page
   open, MailCal asks Gmail's small unread feed once a minute, in a hidden script-less
-  view that is discarded straight away. Hostinger mail, Messages and Messenger have no
+  view that is discarded straight away. After temporary failures the retry delay
+  doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages and Messenger have no
   such feed, so each is opened out of sight for about 45 seconds every five minutes,
   one at a time, to read its unread count, then closed. A new message there can
-  therefore show up to five minutes late, announced by its count only.
+  therefore show several minutes late, longer with many accounts, announced by its count only.
 
 Turn off **Profiles → Check All Profiles in Background** to stop background checking
 altogether. Only profiles you have opened yourself are ever checked.
@@ -127,6 +131,12 @@ Gmail unread feed described above.
 Profiles and settings are in the app's preferences (`local.mailcal`), sign-in data is
 in WebKit's per-profile stores, and cached account photos are in
 `~/Library/Application Support/MailCal/avatars`.
+
+## Verification
+
+Run `./verification/run.sh` to build in a temporary folder and test the view
+lifecycle, Gmail counters and feed retries with local fixtures. See the
+[verification scorecard](verification/README.md) for targets and limitations.
 
 ## Licence
 

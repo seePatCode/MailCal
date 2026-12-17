@@ -1,0 +1,149 @@
+// Linked with production code in a separate process. No sign-in, account loads or network.
+let app = NSApplication.shared
+let subject = AppDelegate()
+subject.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+subject.service = .calendar
+func spin(_ seconds: Double) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+}
+func addView(_ name: String, _ age: Double, _ html: String) {
+    let profile = Profile(id: UUID(), name: name)
+    subject.profiles.append(profile)
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let view = Tab(frame: .zero, configuration: config)
+    view.profileID = profile.id
+    view.service = .calendar
+    view.lastActive = Date().addingTimeInterval(-age)
+    subject.tabs[subject.key(profile, .calendar)] = view
+    view.loadHTMLString("<!doctype html><body>" + html, baseURL: nil)
+}
+func ready() {
+    let deadline = Date().addingTimeInterval(20)
+    while subject.tabs.values.contains(where: { $0.isLoading }), Date() < deadline { spin(0.05) }
+    precondition(!subject.tabs.values.contains(where: { $0.isLoading }), "fixture load timeout")
+}
+func retained() -> [String] {
+    subject.profiles.filter { subject.tabs[subject.key($0,.calendar)] != nil }.map { $0.name }
+}
+addView("selected", 1000, "selected")
+for i in 1...9 { addView("clean-\(i)", Double(90+i), "clean") }
+ready()
+subject.housekeep()
+spin(1)
+let clean = retained()
+print("Retained after 10 clean pages:", clean)
+addView("draft", 1000, "<div contenteditable=true>unsent</div>")
+addView("textarea", 1000, "<textarea>message</textarea>")
+addView("expired", 1000, "clean")
+ready()
+subject.housekeep()
+spin(1)
+let after = retained()
+print("Retained after idle sweep:", after)
+func expect(_ ok: Bool, _ reason: String) {
+    if !ok { print("FAIL", reason); exit(1) }
+}
+expect(clean == ["selected","clean-1","clean-2"], "warm budget or order")
+expect(after == clean + ["draft","textarea"], "unsafe idle sweep")
+addView("switch", 5, "clean")
+addView("field", 950, "<input><script>document.querySelector('input').value='edited'</script>")
+addView("choice", 950, "<select><option>A<option>B</select><script>document.querySelector('select').selectedIndex=1</script>")
+addView("frame", 950, "<iframe srcdoc='<textarea>draft</textarea>'></iframe>")
+ready()
+subject.trimViews()
+spin(1)
+expect(retained().contains("switch"), "switch grace")
+subject.trimViews(underPressure: true)
+subject.current = subject.profiles.firstIndex { $0.name == "switch" }!
+spin(1)
+expect(retained().contains("switch"), "selected during pending check")
+subject.current = 0
+subject.trimViews(underPressure: true)
+spin(1)
+print("Retained under pressure:", retained())
+expect(retained() == ["selected","draft","textarea","field","choice","frame"], "pressure or draft protection")
+subject.hiddenSince = .distantPast
+subject.trimViews()
+subject.hiddenSince = nil
+spin(1)
+expect(retained().contains("selected"), "reopened during pending check")
+subject.hiddenSince = .distantPast
+subject.trimViews()
+spin(1)
+expect(!retained().contains("selected"), "hidden window did not expire")
+print("PASS WebKit lifecycle")
+
+// A virtual clock makes the retry budget deterministic.
+let start = Date(timeIntervalSince1970: 0)
+var retry = FeedRetry()
+var attempts = [Int]()
+for minute in 0..<60 {
+    let now = start.addingTimeInterval(Double(minute * 60))
+    if retry.due <= now {
+        attempts.append(minute)
+        retry.failed(at: now)
+    }
+}
+print("Outage attempt minutes:", attempts)
+expect(attempts == [0,2,6,14,29,44,59], "retry schedule")
+let id = subject.profiles[0].id
+subject.sidebarPending = true
+expect(subject.feedViews.isEmpty, "feed started for an unopened profile")
+let timedOut = FeedView(frame: .zero, configuration: WKWebViewConfiguration())
+timedOut.profileID = id
+subject.feedViews[id] = timedOut
+subject.failedFeed(timedOut)
+subject.failedFeed(timedOut)
+expect(subject.feedRetries[id]?.delay == 120 && subject.feedViews.isEmpty, "duplicate timeout")
+subject.opened.insert(id.uuidString)
+subject.checkFeed(subject.profiles[0])
+expect(subject.feedViews.isEmpty, "retry started before due")
+subject.opened.removeAll()
+subject.unreadCounts[id] = 12
+for status in [0,408,429,500,503] {
+    subject.feedArrived(id, status: status, xml: "")
+}
+expect(subject.feedRetries[id]?.delay == 900 && subject.feedRetries.count == 1, "per-account retry cap")
+expect(subject.unreadCounts[id] == 12 && subject.feedStrikes[id] == nil, "lost count on outage")
+subject.feedArrived(id, status: 200, xml: "<fullcount>7</fullcount>")
+expect(subject.unreadCounts[id] == 7 && subject.feedRetries.isEmpty, "recovery")
+for _ in 0..<3 { subject.feedArrived(id, status: 415, xml: "") }
+expect(subject.feedUnsupported.contains(id), "unsupported feed fallback")
+subject.feedArrived(id, status: 401, xml: "")
+expect(subject.signedOut.contains(id) && subject.unreadCounts[id] == 0, "auth expiry")
+print("PASS feed recovery")
+
+// Run the shipped script against WebKit's DOM with a virtual timer and bridge.
+let config = WKWebViewConfiguration()
+config.websiteDataStore = .nonPersistent()
+let gmail = WKWebView(frame: .zero, configuration: config)
+gmail.loadHTMLString("<body><div class=aim><a href='#inbox' aria-label='Inbox 3 unread'></a></div>", baseURL: nil)
+let deadline = Date().addingTimeInterval(15)
+while gmail.isLoading && Date() < deadline { spin(0.05) }
+var output: String?
+gmail.evaluateJavaScript("""
+(() => {
+  const location = {host:'mail.google.com'}, counts = [];
+  const window = {webkit:{messageHandlers:{mailcal:{postMessage(m){ counts.push(m.count); }}}}};
+  window.top = window;
+  let tick, scans = 0;
+  const setInterval = (callback, ms) => { if (ms === 2000) tick = callback; };
+  const setTimeout = () => {};
+  const query = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => { scans++; return query(selector); };
+  \(pageScript)
+  for (let i=0; i<30; ++i) tick();
+  const stable = scans;
+  document.querySelector('a').setAttribute('aria-label','Inbox 1,234 unread');
+  tick();
+  document.querySelector('.aim').innerHTML = '<a href="#inbox" aria-label="Inbox"></a><span class=bsU>6</span>';
+  tick();
+  document.querySelector('.bsU').remove();
+  tick();
+  return stable + ':' + counts.join(',');
+})()
+""") { value, error in output = value as? String ?? String(describing: error) }
+while output == nil && Date() < deadline { spin(0.05) }
+print("Gmail scans per stable minute and unread transitions:", output ?? "timeout")
+expect(output == "1:3,1234,6,0", "Gmail discovery or count transitions")

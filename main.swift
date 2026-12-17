@@ -63,6 +63,7 @@ final class Tab: WKWebView {
     var service = Service.mail
     var provider = Provider.google
     var lastActive = Date()  // when it was last on screen; idle views get closed
+    var checkingIdle = false
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
     /// Hosts that stay inside this view; links to anything else open in Chrome.
@@ -241,12 +242,18 @@ let pageScript = """
     // The page title only carries the unread count on the inbox list. The Inbox link in
     // the side menu is labelled "Inbox 3 unread" on every view, so read it there too and
     // the count follows along while a message is open.
-    var lastInbox = -1;
+    var lastInbox = -1, inboxLink = null;
     setInterval(function () {
-      var links = document.querySelectorAll('a[href$="#inbox"][aria-label]');
+      // Reuse the live element until Gmail replaces or repurposes its sidebar.
+      var selector = 'a[href$="#inbox"][aria-label]';
+      var links = inboxLink && inboxLink.isConnected && inboxLink.matches(selector) &&
+        /^Inbox(?: [0-9,]+ unread)?$/.test(inboxLink.getAttribute('aria-label').trim())
+        ? [inboxLink] : document.querySelectorAll(selector);
+      inboxLink = null;
       for (var i = 0; i < links.length; i++) {
         var m = /^Inbox(?: ([0-9,]+) unread)?$/.exec(links[i].getAttribute('aria-label').trim());
         if (!m) continue;
+        inboxLink = links[i];
         var n = m[1] ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
         if (!m[1]) {
           // Some layouts keep the number out of the label, in a counter beside the link.
@@ -427,6 +434,17 @@ let avatarFolder: URL = {
     return dir
 }()
 
+// Each account backs off independently. Healthy feeds still run on every tick.
+struct FeedRetry {
+    private(set) var delay: TimeInterval = 60
+    private(set) var due = Date.distantPast
+
+    mutating func failed(at now: Date) {
+        delay = min(delay * 2, 900)
+        due = now.addingTimeInterval(delay)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
                          WKScriptMessageHandler, UNUserNotificationCenterDelegate, NSSearchFieldDelegate,
                          NSToolbarDelegate {
@@ -477,10 +495,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var bursting: Set<String> = []            // views open only for a check
     var burstSeen: [String: Int] = [:]        // the latest count a burst has read
     var housekeeping: Timer?
+    var pressure: DispatchSourceMemoryPressure?
     var lastInput = Date.distantPast          // your last click or keypress in the page area
     var lastOutside = Date.distantPast        // when a page was last allowed to reach outside the app
     let maxUnread = 99_999                    // counts read from pages are capped, so sums can't overflow
     var hiddenSince: Date?                    // when the window was last found closed or minimised
+    var feedRetries: [UUID: FeedRetry] = [:]
     var feedStrikes: [UUID: Int] = [:]        // consecutive unreadable feed answers, per profile
     var inputMonitor: Any?
     var pendingDownloads: [ObjectIdentifier: (temp: URL, final: URL, replacing: Bool)] = [:]
@@ -529,6 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) {
             [weak self] _ in
             // Its view may have been closed while the window was minimised or closed.
+            self?.hiddenSince = nil
             if let self, self.currentTab == nil { self.show() }
         }
         // Remember when you last clicked or typed, so pages can only open things in
@@ -548,6 +569,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         housekeeping = Timer.scheduledTimer(timeInterval: 60, target: self, selector: #selector(housekeep),
                                             userInfo: nil, repeats: true)
+        housekeeping?.tolerance = 5
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in self?.trimViews(underPressure: true) }
+        pressure = source
+        source.resume()
         buildMenu()
         refreshProfileUI()
         show()
@@ -1260,6 +1286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         revealEventually(t)
         if s == .mail {
             feedSeen[p.id] = nil  // the page announces its own mail while it's open
+            feedRetries[p.id] = nil
             signedOut.remove(p.id)
         }
         tabs[k] = t
@@ -1442,7 +1469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func loadFailed(_ webView: WKWebView, _ error: Error) {
-        if let feed = webView as? FeedView { return endFeed(feed) }  // try again next time
+        if let feed = webView as? FeedView { return failedFeed(feed) }
         let e = error as NSError
         // Ignore loads we cancelled ourselves (links handed to Chrome, downloads). If a
         // page is already on screen it simply stays; only a blank view gets the message.
@@ -1534,19 +1561,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: Memory and background checking
 
+    // Keep two recently used views beside the selection. Protect very recent
+    // switches for a minute, except during system memory pressure.
+    func trimViews(underPressure: Bool = false) {
+        let now = Date()
+        let hidden = !window.isVisible || window.isMiniaturized
+        hiddenSince = hidden ? (hiddenSince ?? now) : nil
+        let others = tabs.filter { $0.value !== currentTab && !bursting.contains($0.key) }
+            .sorted { $0.value.lastActive > $1.value.lastActive }
+        for (rank, entry) in others.enumerated() {
+            let age = now.timeIntervalSince(entry.value.lastActive)
+            if underPressure || age > idleLimit || (rank >= 2 && age >= 60) {
+                checkIdle(entry.value, key: entry.key)
+            }
+        }
+        if let since = hiddenSince, now.timeIntervalSince(since) > idleLimit, let tab = currentTab {
+            checkIdle(tab, key: key(profiles[current], service))
+        }
+    }
+
+    // Inspect in an isolated JS world and return only a boolean. A failed check
+    // keeps the view. Recheck identity and visibility after the asynchronous hop.
+    func checkIdle(_ tab: Tab, key k: String) {
+        guard !tab.checkingIdle, !tab.isLoading else { return }
+        tab.checkingIdle = true
+        let last = tab.lastActive
+        let url = tab.url
+        let selected = tab === currentTab
+        let safe = """
+        (() => {
+          function clean(doc) {
+            if (!doc || !doc.body) return false;
+            for (const el of doc.querySelectorAll('textarea, input, [contenteditable]')) {
+              if (el.isContentEditable && (el.textContent.trim() || el.querySelector('img,video'))) return false;
+              if (el.tagName === 'TEXTAREA' && el.value) return false;
+              if (el.tagName !== 'INPUT' || el.type === 'hidden') continue;
+              if (['checkbox','radio'].includes(el.type) ? el.checked !== el.defaultChecked :
+                  el.value !== el.defaultValue || (el.type === 'password' && el.value)) return false;
+            }
+            for (const select of doc.querySelectorAll('select')) {
+              const options = Array.from(select.options);
+              const defaults = options.filter(o => o.defaultSelected);
+              if (!defaults.length && !select.multiple && select.size <= 1) {
+                if (select.selectedIndex > 0) return false;
+              } else if (options.some(o => o.selected !== o.defaultSelected)) return false;
+            }
+            for (const frame of doc.querySelectorAll('iframe')) {
+              if (frame.contentDocument && !clean(frame.contentDocument)) return false;
+            }
+            return Array.from(doc.querySelectorAll('video,audio')).every(v => v.paused);
+          }
+          return clean(document);
+        })()
+        """
+        tab.evaluateJavaScript(safe, in: nil, in: .defaultClient) { [weak self, weak tab] result in
+            guard let self, let tab else { return }
+            tab.checkingIdle = false
+            guard case .success(let value) = result, value as? Bool == true,
+                  self.tabs[k] === tab, !self.bursting.contains(k), !tab.isLoading,
+                  tab.lastActive == last, tab.url == url, selected == (tab === self.currentTab) else { return }
+            if selected && (self.window.isVisible && !self.window.isMiniaturized || self.hiddenSince == nil) { return }
+            self.close(tab, key: k)
+            // The synchronous sweep has already skipped this inbox. Establish
+            // its feed baseline now so the next tick can announce new mail.
+            if tab.service == .mail, let p = self.profiles.first(where: { $0.id == tab.profileID }) {
+                self.checkFeed(p)
+            }
+        }
+    }
+
     /// Runs once a minute. Closes views nobody has looked at for a while, and keeps an eye
     /// on mail for profiles that have no page open, without loading a whole inbox to do it.
     @objc func housekeep() {
         let now = Date()
-        // With the window closed or minimised, the selected view is idle like any other.
-        hiddenSince = window.isVisible ? nil : (hiddenSince ?? now)
-        let unseen = hiddenSince.map { now.timeIntervalSince($0) > idleLimit } ?? false
-        for (k, t) in Array(tabs) {
-            let idle = t === currentTab ? unseen : now.timeIntervalSince(t.lastActive) > idleLimit
-            guard idle else { continue }
-            if bursting.contains(k) { continue }  // a check in progress ends itself
-            close(t, key: k)
-        }
+        trimViews()
         guard backgroundCheck else { return }
         // One burst at a time, the longest-waiting view first, so checks never pile up.
         var due: [(Profile, Service, Date)] = []
@@ -1559,12 +1647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         if bursting.isEmpty, let next = due.min(by: { $0.2 < $1.2 }) { burst(next.0, next.1) }
-        // Only profiles you have opened yourself are checked: one imported from Chrome
-        // and never used causes no requests at all. A profile found signed out is left
-        // alone until you open it again.
-        for p in profiles where tabs[key(p, .mail)] == nil && opened.contains(p.id.uuidString) && !signedOut.contains(p.id) {
-            if p.kind == .google, !feedUnsupported.contains(p.id) { checkFeed(p) }
-        }
+        for p in profiles { checkFeed(p) }
     }
 
     /// Loads a view out of sight just long enough to read its unread count, then closes it.
@@ -1606,6 +1689,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// costs a brief blip, where keeping the inbox page open costs hundreds of megabytes.
     /// WebKit sends the profile's own cookies itself; the app never handles them here.
     func checkFeed(_ p: Profile) {
+        guard backgroundCheck, p.kind == .google, opened.contains(p.id.uuidString),
+              !signedOut.contains(p.id), !feedUnsupported.contains(p.id),
+              tabs[key(p, .mail)] == nil else { return }
+        if let retry = feedRetries[p.id], retry.due > Date() { return }
         let label = wholeInboxFeed.contains(p.id.uuidString) ? "" : "/%5Esq_ig_i_personal"
         guard feedViews[p.id] == nil, let url = URL(string: "https://mail.google.com/mail/u/0/feed/atom" + label) else { return }
         let cfg = WKWebViewConfiguration()
@@ -1617,22 +1704,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         feedViews[p.id] = view
         view.load(URLRequest(url: url))
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak view] in
-            if let view { self?.endFeed(view) }  // give up on a check that hasn't answered
+            if let view { self?.failedFeed(view) }  // give up on a check that hasn't answered
         }
     }
 
+    func failedFeed(_ view: FeedView) {
+        guard feedViews[view.profileID] === view else { return }
+        feedArrived(view.profileID, status: 0, xml: "")
+        endFeed(view)
+    }
+
     func endFeed(_ view: FeedView) {
-        view.stopLoading()
         view.navigationDelegate = nil
+        view.stopLoading()
         if feedViews[view.profileID] === view { feedViews[view.profileID] = nil }
     }
 
     func readFeed(_ view: FeedView) {
         view.evaluateJavaScript("new XMLSerializer().serializeToString(document)") { result, _ in
             // A check that timed out or couldn't be read says nothing either way.
-            if self.feedViews[view.profileID] === view, let xml = result as? String {
-                self.feedArrived(view.profileID, status: 200, xml: xml)
-            }
+            guard self.feedViews[view.profileID] === view else { return }
+            guard let xml = result as? String else { return self.failedFeed(view) }
+            self.feedArrived(view.profileID, status: 200, xml: xml)
             self.endFeed(view)
         }
     }
@@ -1640,8 +1733,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func feedArrived(_ id: UUID, status: Int, xml: String) {
         guard backgroundCheck, let p = profiles.first(where: { $0.id == id }), p.kind == .google,
               tabs[key(p, .mail)] == nil else { return }
-        // Offline, rate-limited or a server hiccup: says nothing; try again next time.
-        if status == 0 || status == 429 || status >= 500 { return }
+        // Transport failures never erase a count or imply sign-out.
+        if status == 0 || status == 408 || status == 429 || status >= 500 {
+            feedRetries[id, default: FeedRetry()].failed(at: Date())
+            return
+        }
+        feedRetries[id] = nil
         if (300..<400).contains(status) || status == 401 || status == 403 {  // signed out
             signedOut.insert(id)
             unreadCounts[id] = 0
@@ -1649,7 +1746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         guard status == 200, let count = xml.firstMatch(of: #/<fullcount>(\d+)</fullcount>/#).flatMap({ Int($0.1) }) else {
             // Not a feed we can read. Only after three such answers in a row is the
-            // account treated as having no feed, and its inbox kept open instead.
+            // account treated as having no feed and checked in bursts instead.
             feedStrikes[id, default: 0] += 1
             if feedStrikes[id, default: 0] >= 3 { feedUnsupported.insert(id) }
             return
@@ -1765,6 +1862,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func toggleBackground() {
         backgroundCheck.toggle()
         if !backgroundCheck {  // stop checks in flight
+            feedRetries.removeAll()
             for view in Array(feedViews.values) { endFeed(view) }
             for k in bursting { if let t = tabs[k] { close(t, key: k) } }
         }
@@ -1840,6 +1938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         unreadCounts[p.id] = nil
         for chat in [Service.messages, .messenger] { textCounts[key(p, chat)] = nil }
         feedSeen[p.id] = nil
+        feedRetries[p.id] = nil
         feedUnsupported.remove(p.id)
         feedStrikes[p.id] = nil
         signedOut.remove(p.id)
