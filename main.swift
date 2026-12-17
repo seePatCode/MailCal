@@ -66,6 +66,8 @@ final class Tab: WKWebView {
     var checkingIdle = false
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
+    var loadedAt = Date()  // when this page was last loaded or reloaded
+    var stale = false  // its count rose out of sight, so what it shows may be out of date
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
     /// Whether a link stays in this view. Messenger also keeps Facebook's own sign-in and
@@ -615,6 +617,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // Its view may have been closed while the window was minimised or closed.
             self?.hiddenSince = nil
             if let self, self.currentTab == nil { self.show() }
+            if let self, let tab = self.currentTab { self.refreshIfStale(tab) }
+        }
+        // Messenger's connection doesn't survive sleep, and the page doesn't always notice.
+        // Once the network is likely back, mark its open views out of date: one out of
+        // sight reloads now, the one you're looking at when you next switch to it.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
+                                                          queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard let self else { return }
+                for t in self.tabs.values where t.service == .messenger && !self.bursting.contains("\(t.profileID.uuidString)/\(t.service.rawValue)") {
+                    t.stale = true
+                    if !self.onScreen(t) { self.refreshIfStale(t) }
+                }
+            }
         }
         // Remember when you last clicked or typed, so pages can only open things in
         // Chrome or start an email as a result of something you just did.
@@ -1362,6 +1378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
         active.lastActive = Date()
         active.frame = container.bounds
+        refreshIfStale(active)
         if lastShown !== active, active.revealed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             active.alphaValue = 0
             NSAnimationContext.runAnimationGroup { context in
@@ -1536,7 +1553,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let tab = webView as? Tab { reveal(tab) }
+        if let tab = webView as? Tab {
+            tab.loadedAt = Date()
+            reveal(tab)
+        }
         if let feed = webView as? FeedView { readFeed(feed) }
     }
 
@@ -1715,6 +1735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func housekeep() {
         let now = Date()
         trimViews()
+        for t in tabs.values where t.stale && !onScreen(t) { refreshIfStale(t) }  // a draft may be gone now
         guard backgroundCheck else { return }
         // One burst at a time, the longest-waiting view first, so checks never pile up.
         var due: [(Profile, Service, Date)] = []
@@ -1760,8 +1781,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
         let n = max(0, min(n, maxUnread))
         if bursting.contains(k) { burstSeen[k] = n; return }
+        let before = tab.service == .mail ? unreadCounts[tab.profileID] : textCounts[k]
         if tab.service == .mail { unreadCounts[tab.profileID] = n } else { textCounts[k] = n }
         refreshUnread()
+        // Messenger keeps its title count current while it is out of sight, but the page
+        // behind it can stop updating, so a new message is counted yet missing until you
+        // reload. A count that rises while you aren't looking reloads it for you. Counts
+        // that settle just after a load are the load itself, not news.
+        if tab.service == .messenger, let before, n > before, !tab.isLoading,
+           Date().timeIntervalSince(tab.loadedAt) > 30, !onScreen(tab) {
+            tab.stale = true
+            refreshIfStale(tab)
+        }
+    }
+
+    /// Whether a view is actually in front of you: selected, in a window that is showing.
+    func onScreen(_ tab: Tab) -> Bool {
+        tab === currentTab && window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+    }
+
+    /// Reloads a Messenger view that may be out of date, but only when that loses nothing:
+    /// it must be on Messenger itself (not a Facebook sign-in or check page) and nothing
+    /// may be typed in its message box. Otherwise it stays marked and is tried again later.
+    func refreshIfStale(_ tab: Tab) {
+        guard tab.stale, tab.service == .messenger, !tab.isLoading,
+              tab.url?.host?.lowercased() == Service.messenger.host else { return }
+        let draftless = """
+        (function () {
+          var boxes = document.querySelectorAll('[contenteditable="true"], textarea');
+          for (var i = 0; i < boxes.length; i++) {
+            if (((boxes[i].value !== undefined ? boxes[i].value : boxes[i].innerText) || '').trim()) return false;
+          }
+          return true;
+        })()
+        """
+        tab.evaluateJavaScript(draftless) { [weak self, weak tab] result, _ in
+            guard let self, let tab, tab.stale, result as? Bool == true,
+                  self.tabs.values.contains(where: { $0 === tab }) else { return }
+            tab.stale = false
+            tab.loadedAt = Date()
+            tab.reload()
+        }
     }
 
     /// Asks Gmail's small unread feed how many messages are waiting, by loading it in a

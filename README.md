@@ -26,7 +26,10 @@ Hostinger.
   Android phone. It is checked every few minutes while closed (see Memory).
 - **Facebook Messenger, likewise.** **Profiles → Show Messenger** adds an entry for
   `messenger.com`, signed in separately inside that profile, with the unread count
-  taken from the page's title.
+  taken from the page's title. Messenger can count a new message while the page left
+  open behind the scenes stops updating, so when the count rises while you aren't
+  looking, and after the Mac wakes, MailCal reloads it for you, unless you have
+  something typed in its message box.
 - **Links open in Chrome.** A link you click that leads outside the mail and calendar
   sites opens in Chrome, in the Chrome profile you matched to that MailCal profile. If
   Chrome isn't installed, your default browser is used. Redirects, such as a company
