@@ -179,3 +179,48 @@ gmail.evaluateJavaScript("""
 while output == nil && Date() < deadline { spin(0.05) }
 print("Gmail scans per stable minute and unread transitions:", output ?? "timeout")
 expect(output == "1:3,1234,6,0", "Gmail discovery or count transitions")
+
+// Cold, warm, failed and background pages share one placeholder. Use unconnected
+// views here so a fast local navigation can't race the transitions under test.
+let loading = AppDelegate()
+loading.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+loading.profiles = [Profile(id: UUID(), name: "Personal"), Profile(id: UUID(), name: "Work")]
+func blankView(_ index: Int) -> Tab {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let view = Tab(frame: .zero, configuration: config)
+    let profile = loading.profiles[index]
+    view.profileID = profile.id
+    loading.tabs[loading.key(profile, .mail)] = view
+    return view
+}
+let personal = blankView(0), work = blankView(1)
+func markIsMoving() -> Bool {
+    loading.loadingMark.layer?.sublayers?.contains { $0.animation(forKey: "turn") != nil } == true
+}
+let initial = loading.avatarImage(loading.profiles[0], index: 0)
+loading.loadingMark.show(initial, service: .mail, reduceMotion: false)
+expect(markIsMoving(), "loading arc did not start")
+loading.loadingMark.show(initial, service: .calendar, reduceMotion: true)
+expect(!markIsMoving() && !loading.loadingMark.isHidden, "Reduce Motion should show a still mark")
+loading.updatePlaceholder()
+expect(!loading.placeholder.isHidden && loading.statusLabel.stringValue == "Personal", "cold load lacks profile identity")
+loading.progressBar.isHidden = false
+loading.updateProgress()
+expect(loading.progressBar.isHidden, "two simultaneous progress indicators")
+loading.current = 1
+loading.updatePlaceholder()
+loading.reveal(personal)
+expect(!loading.placeholder.isHidden && loading.statusLabel.stringValue == "Work", "late background load replaced selection")
+loading.loadFailed(work, URLError(.notConnectedToInternet))
+expect(!loading.placeholder.isHidden && !loading.retryButton.isHidden, "retry missing")
+expect(!markIsMoving() && loading.loadingMark.isHidden, "animation continued after failure")
+work.failure = nil
+loading.updatePlaceholder()
+expect(loading.retryButton.isHidden && loading.statusLabel.stringValue == "Work", "retry state")
+loading.reveal(work)
+expect(loading.placeholder.isHidden && !markIsMoving(), "loader running after reveal")
+loading.current = 0
+loading.updatePlaceholder()
+expect(loading.placeholder.isHidden, "warm switch flashed a loader")
+print("PASS loading transitions")

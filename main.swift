@@ -85,6 +85,70 @@ final class FeedView: WKWebView {
     var profileID = UUID()
 }
 
+/// One loading indicator shared by all profiles. Only the arc moves.
+final class LoadingMark: NSView {
+    private let portrait = NSImageView(frame: NSRect(x: 11, y: 11, width: 54, height: 54))
+    private let track = CAShapeLayer()
+    private let arc = CAShapeLayer()
+    private let badge = NSView(frame: NSRect(x: 48, y: 1, width: 28, height: 28))
+    private let glyph = NSImageView(frame: NSRect(x: 7, y: 7, width: 14, height: 14))
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 76, height: 76) }
+    override var wantsUpdateLayer: Bool { true }
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 76, height: 76))
+        wantsLayer = true
+        for ring in [track, arc] {
+            ring.frame = bounds
+            ring.path = CGPath(ellipseIn: bounds.insetBy(dx: 6, dy: 6), transform: nil)
+            ring.fillColor = nil
+            ring.lineWidth = 2
+            ring.lineCap = .round
+            layer?.addSublayer(ring)
+        }
+        arc.strokeEnd = 0.3
+        addSubview(portrait)
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 14
+        badge.layer?.borderWidth = 2
+        glyph.contentTintColor = .white
+        glyph.imageScaling = .scaleProportionallyUpOrDown
+        badge.addSubview(glyph)
+        addSubview(badge)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic view") }
+
+    override func updateLayer() {
+        let accent = NSColor.controlAccentColor
+        track.strokeColor = accent.withAlphaComponent(0.15).cgColor
+        arc.strokeColor = accent.cgColor
+        badge.layer?.backgroundColor = accent.cgColor
+        badge.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
+    }
+
+    func show(_ image: NSImage, service: Service, reduceMotion: Bool) {
+        portrait.image = image
+        glyph.image = NSImage(systemSymbolName: service.symbol, accessibilityDescription: nil)
+        isHidden = false
+        arc.removeAnimation(forKey: "turn")
+        guard !reduceMotion else { return }
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.byValue = -2 * Double.pi
+        turn.duration = 1.4
+        turn.repeatCount = .infinity
+        arc.add(turn, forKey: "turn")
+    }
+
+    func stop() {
+        arc.removeAnimation(forKey: "turn")
+        portrait.image = nil
+        isHidden = true
+    }
+}
+
 /// A borderless icon button that shows a soft highlight under the pointer.
 final class HoverButton: NSButton {
     var isOn = false
@@ -454,7 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let rail = FlippedView()
     let sidebarWidth: CGFloat = 78
     let placeholder = NSStackView()
-    let spinner = NSProgressIndicator()
+    let loadingMark = LoadingMark()
     let statusLabel = NSTextField(labelWithString: "")
     let retryButton = NSButton(title: "Try Again", target: nil, action: nil)
     let progressBar = NSView()
@@ -672,20 +736,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         container.wantsLayer = true
 
         // Shown behind a page until it has something to display, or if it fails to load.
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
-        statusLabel.font = .systemFont(ofSize: 13)
-        statusLabel.textColor = .secondaryLabelColor
         statusLabel.alignment = .center
-        statusLabel.maximumNumberOfLines = 3
         retryButton.bezelStyle = .rounded
         retryButton.target = self
         retryButton.action = #selector(retry)
         placeholder.orientation = .vertical
         placeholder.alignment = .centerX
         placeholder.spacing = 12
-        [spinner, statusLabel, retryButton].forEach(placeholder.addArrangedSubview)
+        [loadingMark, statusLabel, retryButton].forEach(placeholder.addArrangedSubview)
         placeholder.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(placeholder)
 
@@ -1304,7 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
         active.lastActive = Date()
         active.frame = container.bounds
-        if lastShown !== active, active.revealed {  // quick cross-fade when switching views
+        if lastShown !== active, active.revealed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             active.alphaValue = 0
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.14
@@ -1338,9 +1396,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard !tab.revealed else { return }
         tab.revealed = true
         tab.failure = nil
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            tab.animator().alphaValue = 1
+        if tab === currentTab, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                tab.animator().alphaValue = 1
+            }
+        } else {
+            tab.alphaValue = 1
         }
         if tab === currentTab {
             updatePlaceholder()
@@ -1391,26 +1453,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func updatePlaceholder() {
-        guard let tab = currentTab else { return }
-        if let failure = tab.failure {
-            spinner.stopAnimation(nil)
-            statusLabel.stringValue = "Couldn't load \(service.label) for \(profiles[current].name).\n\(failure)"
-            retryButton.isHidden = false
-            placeholder.isHidden = false
-        } else if !tab.revealed {
-            spinner.startAnimation(nil)
-            statusLabel.stringValue = "Loading \(service.label)…"
-            retryButton.isHidden = true
-            placeholder.isHidden = false
-        } else {
-            spinner.stopAnimation(nil)
+        guard let tab = currentTab, !tab.revealed else {
+            loadingMark.stop()
             placeholder.isHidden = true
+            return
+        }
+        let profile = profiles[current]
+        placeholder.isHidden = false
+        retryButton.isHidden = tab.failure == nil
+        if let failure = tab.failure {
+            loadingMark.stop()
+            statusLabel.font = .systemFont(ofSize: 13)
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.maximumNumberOfLines = 3
+            statusLabel.lineBreakMode = .byWordWrapping
+            statusLabel.stringValue = "Couldn't load \(service.label) for \(profile.name).\n\(failure)"
+            statusLabel.setAccessibilityLabel(nil)
+        } else {
+            loadingMark.show(avatarImage(profile, index: current), service: service,
+                             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+            statusLabel.font = .systemFont(ofSize: 14, weight: .medium)
+            statusLabel.textColor = .labelColor
+            statusLabel.maximumNumberOfLines = 1
+            statusLabel.lineBreakMode = .byTruncatingTail
+            statusLabel.stringValue = profile.name
+            statusLabel.setAccessibilityLabel("Opening \(service.label) for \(profile.name)")
         }
     }
 
     /// A thin accent-coloured bar along the top of the page while it loads.
     func updateProgress() {
-        guard let tab = currentTab else { return }
+        guard let tab = currentTab, tab.revealed else {
+            progressBar.isHidden = true
+            return
+        }
         let size = container.bounds.size
         let top = size.height - 2
         if tab.isLoading, tab.estimatedProgress < 1, tab.failure == nil {
@@ -1448,7 +1524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     /// A safety net: a page that loads slowly or oddly is shown anyway after ten seconds,
-    /// so a view can never stay hidden behind the spinner for good.
+    /// so a view can never stay hidden behind the loading mark for good.
     func revealEventually(_ tab: Tab) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self, weak tab] in
             if let tab, !tab.revealed, tab.failure == nil { self?.reveal(tab) }

@@ -23,6 +23,7 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | Stable Gmail inbox link | 30 document searches in 30 ticks | 1 search, same sequence of 3, 1234, 6 and 0 including sidebar replacement |
 | Gmail history state | Internal navigation input kept clean inboxes alive | Expire the clean inbox and preserve all six editor and lookalike cases |
 | Equal feed totals | Rebuilt the sidebar every time | Process new feed entries, redraw only when the count changes |
+| Opening a profile | Generic spinner and loading bar | Show the selected profile until reveal, respect Reduce Motion, stop on error, and skip the loader on warm switches |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence
