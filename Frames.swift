@@ -63,7 +63,7 @@ final class Frames {
     }
 
     private func file(_ key: String, _ dark: Bool) -> URL {
-        folder.appendingPathComponent(key.replacingOccurrences(of: "/", with: "-") + (dark ? "-dark" : "") + ".heic")
+        folder.appendingPathComponent(key.replacingOccurrences(of: "/", with: "-") + (dark ? "-dark" : "") + ".jpg")
     }
 
     func save(_ image: CGImage, for key: String, dark: Bool) { disk.async { self.write(image, key, dark) } }
@@ -76,8 +76,8 @@ final class Frames {
         values.isExcludedFromBackup = true
         try? place.setResourceValues(values)
         let data = NSMutableData()
-        guard let out = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else { return }
-        CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard let out = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
         guard CGImageDestinationFinalize(out) else { return }
         let target = file(key, dark), draft = folder.appendingPathComponent(UUID().uuidString)
         // Private from the first byte, then moved into place whole.

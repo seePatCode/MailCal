@@ -74,13 +74,19 @@ the mail site's own settings.
 The pages are what cost memory, not the app: Gmail takes around 550 MB. Every page is the
 site's normal desktop version. **MailCal → Memory Use** chooses what happens to them.
 
-- **Shrink When the Window Closes** (default). 30 seconds after you close the window MailCal
-  replaces itself with MailCalIdle, a small program without WebKit. It keeps the Dock icon,
-  badge and notifications, and turns back into MailCal when you click the icon, a notification
-  or an email link. Your page loads afresh then. Minimising or hiding the window doesn't shrink
-  it. While the window is open, views you have left close after a minute.
-- **Keep Running in the Background.** The selected view and two recent ones stay ready, and
-  close only after 15 minutes unused.
+| | Window open | Window closed |
+|---|---|---|
+| **Keep Every Page Ready** | Loads your views ahead, one at a time, while over 40% of memory is free, and keeps them until macOS runs short | The same |
+| **Keep Recent Pages Ready** | The selected view and two recent ones | Closed after 15 minutes |
+| **Shrink When the Window Closes** (default) | The selected view, others for a minute | After 30 seconds, about 14 MB |
+| **Quit When the Window Closes, Still Check Mail** | The same | After 30 seconds, nothing runs |
+
+- **Shrinking.** MailCal replaces itself with MailCalIdle, a small program without WebKit. It
+  keeps the Dock icon, badge and notifications, and turns back into MailCal when you click the
+  icon, a notification or an email link. Minimising or hiding the window doesn't shrink it.
+- **Quitting.** macOS starts a brief check each minute through a login item, which MailCal adds
+  when you pick this and removes when you pick something else. There is no Dock badge, and the
+  icon stays only if you keep it in the Dock.
 - **Unsaved work.** MailCal skips loading pages and checks for common draft fields and playing
   media before closing a page, and never shrinks while such a page is open. Custom editors,
   uploads and cross-origin frames can hide unsaved work. Save important changes before
@@ -88,7 +94,8 @@ site's normal desktop version. **MailCal → Memory Use** chooses what happens t
 - **Background checking doesn't keep pages loaded.** Once a minute MailCal asks Gmail's small
   unread feed about each Gmail profile that has no full page open. After temporary failures the
   retry delay doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages
-  and Messenger have no such feed, so each is opened out of sight every five minutes, one at a
+  and Messenger have no such feed, so each is opened out of sight every five minutes, or every
+  15 when nobody has touched the Mac for five, and not behind a locked screen. They go one at a
   time, to read its unread count, then closed: after about 45 seconds, or once the
   count settles when shrinking is on. Memory use rises by a few hundred megabytes while that happens.
   A new message there can show several minutes late, longer with many accounts, announced by
@@ -96,6 +103,18 @@ site's normal desktop version. **MailCal → Memory Use** chooses what happens t
 
 Turn off **Profiles → Check All Profiles in Background** to stop background checking
 altogether. Only profiles you have opened yourself are ever checked.
+
+## Opening things quickly
+
+- **Pictures.** A view that has to load again shows a picture of how it last looked until its
+  list is really on screen. The picture can be up to three days old and ignores clicks. Turn it
+  off with **MailCal → Show Last View While Loading**, which also deletes the pictures.
+- **Resting the pointer** on a sidebar button starts loading that view. If you don't open it
+  within eight seconds it is thrown away.
+- **Dock menu.** Right-click the Dock icon for the latest unread mail and chats, without loading
+  anything.
+- **One message.** Opening a message from the Dock menu or a mail notification shows just that
+  message first, then the full Gmail takes its place with the message open.
 
 ## Things to know before you rely on it
 
@@ -141,9 +160,17 @@ themselves, the app makes two kinds of request of its own: the account photo, an
 Gmail unread feed described above.
 
 Profiles, settings, unread counts and the IDs of mail already announced are in the app's
-preferences (`local.mailcal`), sign-in data is
-in WebKit's per-profile stores, and cached account photos are in
-`~/Library/Application Support/MailCal/avatars`.
+preferences (`local.mailcal`), and sign-in data is in WebKit's per-profile stores.
+`~/Library/Application Support/MailCal` holds:
+
+- `avatars`: account photos.
+- `frames`: the last picture of each view. **These show your mail, calendar and chats.** Only
+  your user account can read them, and they are left out of backups.
+- `unread.json`: senders and subjects of up to six unread messages per profile, for the Dock
+  menu. Only your user account can read it.
+
+Pictures and unread entries are deleted when you remove a profile. A profile's entries also go
+when Gmail signs out, and its pictures when a view turns out to be showing a sign-in page.
 
 ## Verification
 

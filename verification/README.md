@@ -27,6 +27,11 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | Low memory mode | Not present | Keep only the selection, drafts and views left in the last minute; Gmail is always the full page |
 | Closed window in that mode | WebKit stayed loaded | Ready to shrink after 30 seconds with no page left; never with a draft, an open window or in Standard mode |
 | Idle checks | Each feed used a WebKit page | Announce new mail once, keep counts through outages, schedule fallbacks; damaged cookie files never crash and cookies match only Google over HTTPS |
+| Last picture of a view | Loading ring until the page draws | Shown at once at the same size only; removed when the list is on screen, on failure, on sign-in pages and with its profile; private file |
+| Resting on a button | Loads on click | Loads once, for opened profiles only, never when memory is short; dropped after 8 seconds unopened |
+| Dock menu | None | Up to five entries per profile, hidden profiles left out, each opening its own message |
+| Every page ready | Closed by age | Kept at any age, closed under memory pressure |
+| Chat checks | Every 5 minutes | Every 5 minutes in use, 15 when away, none while locked |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence
