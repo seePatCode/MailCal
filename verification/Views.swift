@@ -295,6 +295,26 @@ expect(framed.frameView == nil && !framed.placeholder.isHidden, "a picture hid t
 framed.frames.forget(framed.profiles[0].id.uuidString)
 expect(shelved().isEmpty, "picture outlived its profile")
 try? FileManager.default.removeItem(at: shelf)
+let plainEdge = framed.topEdge(of: canvas(wide, tall, flat: true))
+expect(plainEdge.map { $0.redComponent > 0.95 && abs($0.greenComponent - 0.5) < 0.05 } == true, "page edge colour")
+expect(framed.topEdge(of: canvas(wide, tall, flat: false)) == nil, "took one colour from a many-coloured edge")
+
+// The message preview: a reply address is hidden only when it is really the sender's.
+let sheet = WKWebViewConfiguration()
+sheet.websiteDataStore = .nonPersistent()
+sheet.defaultWebpagePreferences.allowsContentJavaScript = false
+sheet.userContentController.addUserScript(WKUserScript(source: MessagePreview.style, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+let letter = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: sheet)
+func mail(_ from: String, _ reply: String, _ body: String) -> String {
+    "<table class=message><tr><td><font>\(from)</font><div class=replyto>Reply-To: \(reply)</div><table><tr><td>\(body)</td></tr></table></td></tr></table>"
+}
+letter.loadHTMLString(mail("Ana &lt;ana@a.test&gt;", "Ana &lt;ana@a.test&gt;", "hi") + mail("Ana &lt;xana@a.test&gt;", "ana@a.test", "<b style='color:red'>hi</b>")
+    + mail("ana@a.test &lt;evil@b.test&gt;", "ana@a.test", "<img>") + "<script>document.title='ran'</script>", baseURL: URL(string: "https://mail.google.com/")!)
+while letter.isLoading { spin(0.05) }
+var sheetState: String?
+letter.evaluateJavaScript("[].map.call(document.querySelectorAll('table.message'), function (m) { return (m.classList.contains('plain') ? 'plain' : 'styled') + (m.querySelector('.replyto').style.display ? '' : '+reply') }).join() + document.title") { r, _ in sheetState = r as? String ?? "?" }
+while sheetState == nil { spin(0.05) }
+expect(sheetState == "plain,styled+reply,styled+reply", "message preview: " + sheetState!)
 
 // Resting the pointer on a button loads that view once; it is dropped if never opened.
 framed.store = { _ in .nonPersistent() }

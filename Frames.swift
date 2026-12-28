@@ -119,7 +119,9 @@ final class Frames {
 
 /// Covers a page with its last picture. It takes clicks so none reach a half-loaded page.
 final class FrameView: NSView {
-    init(_ image: CGImage, frame: NSRect) {
+    let key: String
+    init(_ image: CGImage, key: String, frame: NSRect) {
+        self.key = key
         super.init(frame: frame)
         wantsLayer = true
         layer?.contents = image
@@ -141,14 +143,66 @@ extension AppDelegate {
     /// Puts up the last picture of a view that is not usable yet. True if there was one.
     @discardableResult
     func showFrame(for tab: Tab) -> Bool {
+        guard !tab.ready, tab.failure == nil, let k = tabs.first(where: { $0.value === tab })?.key else {
+            dropFrame(animated: false)
+            return false
+        }
+        return cover(k)
+    }
+
+    @discardableResult
+    func cover(_ k: String) -> Bool {
+        if frameView?.key == k { return true }
         dropFrame(animated: false)
-        guard !tab.ready, tab.failure == nil, let k = tabs.first(where: { $0.value === tab })?.key else { return false }
         let scale = window.backingScaleFactor, size = container.bounds.size
         guard let image = frames.load(k, dark: isDark, pixels: CGSize(width: size.width * scale, height: size.height * scale)) else { return false }
-        let view = FrameView(image, frame: container.bounds)
+        let view = FrameView(image, key: k, frame: container.bounds)
         container.addSubview(view, positioned: .below, relativeTo: progressBar)
         frameView = view
+        edges[k] = edges[k] ?? topEdge(of: image)
         return true
+    }
+
+    /// The first thing drawn when MailCal opens: the window as you left it. Making the page's
+    /// own view takes longer than all of this, so it comes after.
+    func openWindow() {
+        if pendingMailto == nil, pendingNotification == nil, cover(key(profiles[current], service)) { updateTint() }
+        updateTitle()
+        rebuildSidebar()
+        window.makeKeyAndOrderFront(nil)
+        CATransaction.flush()
+    }
+
+    // MARK: Matching the page's edge
+
+    /// The colour along the very top of a page, if it is one colour from side to side.
+    func topEdge(of image: CGImage) -> NSColor? {
+        let spots = 9
+        guard let strip = image.cropping(to: CGRect(x: 0, y: 1, width: image.width, height: 1)),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let c = CGContext(data: nil, width: spots, height: 1, bitsPerComponent: 8, bytesPerRow: spots * 4, space: space,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        c.interpolationQuality = .none
+        c.draw(strip, in: CGRect(x: 0, y: 0, width: spots, height: 1))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        for i in 1..<spots { for n in 0..<3 where abs(Int(p[i * 4 + n]) - Int(p[n])) > 10 { return nil } }
+        return NSColor(srgbRed: CGFloat(p[0]) / 255, green: CGFloat(p[1]) / 255, blue: CGFloat(p[2]) / 255, alpha: 1)
+    }
+
+    /// Reads that colour from the page now showing, so the strip above it can match.
+    func readEdge(_ tab: Tab) {
+        guard tab === currentTab, let k = tabs.first(where: { $0.value === tab })?.key else { return }
+        let how = WKSnapshotConfiguration()
+        how.rect = NSRect(x: 0, y: 0, width: tab.bounds.width, height: 4)
+        how.afterScreenUpdates = false
+        tab.takeSnapshot(with: how) { [weak self, weak tab] image, _ in
+            guard let self, let tab, tab === self.currentTab, self.tabs[k] === tab,
+                  let image = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            let edge = self.topEdge(of: image)
+            guard edge != self.edges[k] else { return }
+            self.edges[k] = edge
+            self.updateTint()
+        }
     }
 
     func dropFrame(animated: Bool) {
@@ -188,6 +242,7 @@ extension AppDelegate {
         if tab === currentTab {
             dropFrame(animated: true)
             dropPreview()
+            readEdge(tab)
         }
     }
 

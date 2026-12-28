@@ -30,9 +30,9 @@ final class MessagePreview: WKWebView, WKNavigationDelegate {
         body { margin: 0; padding: 30px 32px 60px; background: transparent !important; color: var(--ink); }
         body, td, div, p, a, font { font-family: -apple-system, system-ui, sans-serif; }
         .bodycontainer > table, hr { display: none; }
-        .maincontent { max-width: 820px; margin: 0 auto; }
+        .maincontent { max-width: 720px; margin: 0 auto; }
         .maincontent > table:not(.message) { margin: 0 0 20px 22px; }
-        .maincontent > table:not(.message) font[size="+1"] b { font-size: 22px; font-weight: 600; letter-spacing: -.012em; line-height: 1.3; }
+        .maincontent > table:not(.message) font[size="+1"] b { font-size: 22px; font-weight: 600; line-height: 1.3; }
         .maincontent > table:not(.message) font[size="-1"] { font-size: 12px; color: var(--quiet); }
         table.message { margin-top: 12px; padding: 18px 22px 10px; background: #fff; color: #1d1d1f; color-scheme: light;
                         border-radius: 12px; box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.06); }
@@ -42,8 +42,26 @@ final class MessagePreview: WKWebView, WKNavigationDelegate {
         table.message .recipient { color: #6e6e73; font-size: 12px; line-height: 1.5; }
         table.message > tbody > tr > td > table > tbody > tr > td { padding: 14px 0 10px; }
         table.message > tbody > tr > td > table > tbody > tr > td > div > font { font-size: 14px; line-height: 1.5; }
-        table.message img { max-width: 100%; }`;
+        table.message img { max-width: 100%; }
+        @media (prefers-color-scheme: dark) {
+          table.message.plain { background: #2c2c2e; color: #f2f2f7; color-scheme: dark; box-shadow: none; }
+          table.message.plain > tbody > tr:first-child b { color: #f2f2f7; }
+          table.message.plain > tbody > tr:first-child font, table.message.plain .recipient { color: #a1a1a6; }
+          table.message.plain a:link { color: #6cb0ff; }
+        }`;
       (document.head || document.documentElement).appendChild(css);
+      // Mail that brings its own design keeps its white paper. Plain writing follows the
+      // window into dark mode. A reply address is shown only when it isn't the sender's.
+      Array.prototype.forEach.call(document.querySelectorAll('table.message'), function (m) {
+        var body = m.querySelector('table'), from = m.querySelector('font');
+        if (body && !body.querySelector('table, img, style, [bgcolor], [color], [style*="color"], [style*="background"]')) m.classList.add('plain');
+        function address(e) {  // the last one, so an address posing as a name is not taken for it
+          var all = e && e.textContent.toLowerCase().match(/[^\\s<>:,]+@[^\\s<>,]+/g);
+          return all && all[all.length - 1];
+        }
+        var reply = m.querySelector('.replyto');
+        if (reply && address(reply) && address(reply) === address(from)) reply.style.display = 'none';
+      });
     })()
     """
 

@@ -548,6 +548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var frames = Frames()
     var frameView: FrameView?                 // the last picture of a view, over it while it loads
     var messagePreview: MessagePreview?       // one message, over Gmail while it loads
+    var edges: [String: NSColor] = [:]        // the colour along the top of each view's page
     var aimedAt: String?                      // the view whose sidebar button the pointer is on
     var early: Set<String> = []               // views loading only because the pointer rested there
     let headStartLimit: TimeInterval = 8
@@ -576,6 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if memory == .none, backgroundCheck, checkAgent.status != .enabled { try? checkAgent.register() }
         buildWindow()
         applyAppearance()
+        openWindow()
         appearanceObserver = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.applyAppearance() }
         }
@@ -851,8 +853,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         selectionCard.wantsLayer = true
         selectionCard.layer?.cornerRadius = 12
         selectionCard.layer?.cornerCurve = .continuous
-
-        window.makeKeyAndOrderFront(nil)
     }
 
     func item(_ title: String, _ action: Selector?, _ key: String = "",
@@ -1017,7 +1017,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 name.textColor = selected ? .labelColor : .secondaryLabelColor
                 name.alignment = .center
                 name.lineBreakMode = .byTruncatingTail
-                name.frame = NSRect(x: 9, y: y + 50, width: w - 18, height: 14)
+                name.allowsDefaultTighteningForTruncation = true
+                name.frame = NSRect(x: 3, y: y + 50, width: w - 6, height: 14)
                 name.toolTip = p.name
                 rail.addSubview(name)
 
@@ -1046,20 +1047,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     button.sendAction(on: .leftMouseDown)  // switch on the press, not the release
                     button.isBordered = false
                     button.isOn = on
-                    button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
-                    button.contentTintColor = on ? .white : .secondaryLabelColor
+                    button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+                    button.contentTintColor = on ? .labelColor : .labelColor.withAlphaComponent(0.6)
                     button.frame = NSRect(x: left + CGFloat(n) * (bw + gap), y: y + 69, width: bw, height: 24)
                     button.toolTip = "\(p.name) — \(s.label)"
                     button.wantsLayer = true
                     button.layer?.cornerRadius = 7
                     button.layer?.cornerCurve = .continuous
-                    button.layer?.backgroundColor = on ? NSColor.controlAccentColor.cgColor : nil
+                    button.layer?.backgroundColor = on ? NSColor.labelColor.withAlphaComponent(0.14).cgColor : nil
                     rail.addSubview(button)
                 }
                 y += 106
             }
             // Text messages get an entry of their own, with their own count.
             let chatting = profiles.enumerated().flatMap { entry in entry.element.chats.map { (entry.offset, entry.element, $0) } }
+            if !chatting.isEmpty {
+                let line = NSView(frame: NSRect(x: (w - 24) / 2, y: y + 4, width: 24, height: 1))
+                line.wantsLayer = true
+                line.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.13).cgColor
+                rail.addSubview(line)
+                y += 10
+            }
             for (i, p, chat) in chatting {
                 let selected = i == current && service == chat
                 let shared = chatting.filter { $0.2 == chat }.count > 1
@@ -1098,7 +1106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 name.textColor = selected ? .labelColor : .secondaryLabelColor
                 name.alignment = .center
                 name.lineBreakMode = .byTruncatingTail
-                name.frame = NSRect(x: 9, y: y + 50, width: w - 18, height: 14)
+                name.allowsDefaultTighteningForTruncation = true
+                name.frame = NSRect(x: 3, y: y + 50, width: w - 6, height: 14)
                 name.toolTip = title
                 rail.addSubview(name)
                 let count = textCounts[key(p, chat)] ?? 0
@@ -1454,8 +1463,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func updateTint() {
         guard window != nil else { return }
         var pageColor: NSColor?
-        if let tab = currentTab, tab.revealed, tab.failure == nil {
-            pageColor = (tab.themeColor ?? tab.underPageBackgroundColor)?.usingColorSpace(.sRGB)
+        if let tab = currentTab, tab.revealed || frameView != nil, tab.failure == nil {
+            pageColor = edges[key(profiles[current], service)] ?? (tab.revealed ? tab.themeColor ?? tab.underPageBackgroundColor : nil)?.usingColorSpace(.sRGB)
+        } else if let frameView {
+            pageColor = edges[frameView.key]
         }
         // The app's own chrome always follows the system's light/dark setting. Only borrow
         // the page's colour when it suits that setting: a light page never turns the
