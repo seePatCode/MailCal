@@ -10,6 +10,7 @@ import WebKit
 /// view at all (a sign-in page, say), so nothing should cover it.
 let readinessScript = """
 (function () {
+  if (location.protocol === 'about:') return 'wait';  // nothing has arrived yet
   function seen(q) {
     return Array.prototype.some.call(document.querySelectorAll(q), function (e) { return e.offsetHeight > 8 && e.getClientRects().length > 0; });
   }
