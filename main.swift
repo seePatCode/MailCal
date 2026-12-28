@@ -67,10 +67,6 @@ final class Tab: WKWebView {
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
     var loadedAt = Date()  // when this page was last loaded or reloaded
-    /// The browser name that gets this tab Google's light mobile Gmail, fixed when the tab
-    /// is made. That page reports no counts or notifications. Nil for every other page.
-    var agent: String?
-    var mobile: Bool { agent != nil }
     var stale = false  // its count rose out of sight, so what it shows may be out of date
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
@@ -235,15 +231,6 @@ let pageScript = """
         return;
       }
     }, 1000);
-  }
-
-  // Mobile Gmail advertises its phone app above the inbox; there is no such app here.
-  if (host === 'mail.google.com' && window.top === window && /iPad|iPhone/.test(navigator.userAgent)) {
-    var glances = 0, advert = setInterval(function () {
-      var bar = document.getElementById('speedbump');
-      if (bar && /on the app/.test(bar.textContent || '')) { bar.style.display = 'none'; clearInterval(advert); }
-      if (++glances > 60) clearInterval(advert);
-    }, 500);
   }
 
   // Web notifications don't exist in an embedded web view; forward them to the app.
@@ -472,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                          NSToolbarDelegate {
     var window: NSWindow!
     let container = NSView()
+    var store = { (id: UUID) in WKWebsiteDataStore(forIdentifier: id) }  // tests swap in an empty one
     let sidebar = NSVisualEffectView()
     let rail = FlippedView()
     let sidebarWidth: CGFloat = 78
@@ -1305,29 +1293,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     var currentTab: Tab? { tabs[key(profiles[current], service)] }
 
-    /// Most of a light page's memory is the pixels it is drawn into, so phone Gmail is a
-    /// phone-width column in the middle of the window rather than stretched across it.
-    func place(_ t: Tab) {
-        let all = container.bounds
-        let width = t.mobile && t.agent == MemoryMode.lowest.gmailAgent ? min(480, all.width) : all.width
-        t.frame = NSRect(x: ((all.width - width) / 2).rounded(), y: 0, width: width, height: all.height)
-        t.autoresizingMask = width < all.width ? [.height, .minXMargin, .maxXMargin] : [.width, .height]
-    }
-
-    /// `full` asks for desktop Gmail whatever the memory mode.
-    func tab(_ p: Profile, _ s: Service, full: Bool = false) -> Tab {
+    func tab(_ p: Profile, _ s: Service) -> Tab {
         let k = key(p, s)
         if let existing = tabs[k] { return existing }
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
+        cfg.websiteDataStore = store(p.id)
         cfg.applicationNameForUserAgent = "Version/18.5 Safari/605.1.15"
-        // Lockdown Mode turns off JavaScript compilation, a third or more of a Google page's
-        // memory. It also turns off web fonts, so Calendar's icons show as words: only
-        // Lowest accepts that. Messages and Messenger do not start under it at all.
-        // It is only ever turned on here, never off, so the system's own setting stands.
-        if p.kind == .google, s == .mail && memory.small || s == .calendar && memory == .lowest {
-            cfg.defaultWebpagePreferences.isLockdownModeEnabled = true
-        }
         if let countOnly { cfg.userContentController.add(countOnly) }
         cfg.userContentController.addUserScript(
             WKUserScript(source: pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -1336,9 +1307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         t.profileID = p.id
         t.service = s
         t.provider = p.kind
-        t.agent = !full && s == .mail && p.kind == .google ? memory.gmailAgent : nil
-        if t.mobile { t.customUserAgent = t.agent }
-        place(t)
+        t.autoresizingMask = [.width, .height]
         t.pageZoom = zoom
         t.navigationDelegate = self
         t.uiDelegate = self
@@ -1365,7 +1334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             DispatchQueue.main.async { self?.progressChanged(tab) }
         }
         revealEventually(t)
-        if s == .mail, !t.mobile {
+        if s == .mail {
             feedSeen[p.id] = nil  // the page announces its own mail while it's open
             feedRetries[p.id] = nil
             signedOut.remove(p.id)
@@ -1385,7 +1354,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
         if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
         active.lastActive = Date()
-        place(active)
         refreshIfStale(active)
         if lastShown !== active, active.revealed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             active.alphaValue = 0
@@ -1402,7 +1370,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         updatePlaceholder()
         updateProgress()
         saveState()
-        if memory == .lowest { DispatchQueue.main.async { self.trimViews() } }  // drop the view just left
     }
 
     /// The window title names the profile and view. If the page has gone somewhere
@@ -1565,9 +1532,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let tab = webView as? Tab {
             tab.loadedAt = Date()
             reveal(tab)
-            // Reaching Gmail means you are signed in, whatever the feed said before.
-            if tab.mobile, tab.url?.host == Provider.google.host(.mail), signedOut.remove(tab.profileID) != nil,
-               let p = profiles.first(where: { $0.id == tab.profileID }) { checkFeed(p) }
         }
         if let feed = webView as? FeedView { readFeed(feed) }
     }
@@ -1679,7 +1643,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             .sorted { $0.value.lastActive > $1.value.lastActive }
         for (rank, entry) in others.enumerated() {
             let age = now.timeIntervalSince(entry.value.lastActive)
-            if underPressure || age > idleLimit || (memory.small && hidden && age > idleGrace) || (rank >= (memory.small ? 0 : 2) && age >= (memory == .lowest ? 0 : 60)) {
+            if underPressure || age > idleLimit || (memory.small && hidden && age > idleGrace) || (rank >= (memory.small ? 0 : 2) && age >= 60) {
                 checkIdle(entry.value, key: entry.key)
             }
         }
@@ -1835,7 +1799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         bursting.insert(k)
         burstSeen[k] = nil
         lastBurst[k] = Date()
-        let view = tab(p, s, full: true)  // mobile Gmail shows no count to read
+        let view = tab(p, s)
         if memory.small { settleBurst(view, key: k, last: nil, steady: 0) }
         DispatchQueue.main.asyncAfter(deadline: .now() + burstLength) { [weak self, weak view] in
             if let self, let view { self.endBurst(view, key: k) }
@@ -1962,12 +1926,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    /// Whether an open page is keeping this profile's mail count itself. Mobile Gmail doesn't.
-    func pageReportsMail(_ p: Profile) -> Bool { tabs[key(p, .mail)].map { !$0.mobile } ?? false }
+    /// Whether an open page is keeping this profile's mail count itself.
+    func pageReportsMail(_ p: Profile) -> Bool { tabs[key(p, .mail)] != nil }
 
     func loadFeed(_ p: Profile, _ url: URL) {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
+        cfg.websiteDataStore = store(p.id)
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let view = FeedView(frame: .zero, configuration: cfg)
         view.profileID = p.id
@@ -2357,9 +2321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             safe.insert(charactersIn: "-._~")
             if let encoded = mailto.absoluteString.addingPercentEncoding(withAllowedCharacters: safe),
                let url = URL(string: "https://mail.google.com/mail/?extsrc=mailto&url=\(encoded)") {
-                // Mobile Gmail may not take a prefilled message, so this one uses the full page.
-                if let open = tabs[key(p, .mail)], open.mobile { close(open, key: key(p, .mail)) }
-                tab(p, .mail, full: true).load(URLRequest(url: url))
+                tab(p, .mail).load(URLRequest(url: url))
             }
         }
         // Hostinger has no address that starts a message, so its mail is just brought forward.
@@ -2458,7 +2420,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         memory = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "memory")
         sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
-        // Open pages keep their form until they are next opened, so nothing typed is lost.
         housekeep()
     }
 
@@ -2617,16 +2578,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // wrong site never ends up loaded in this one.
             if let target = tab.provider.service(for: url), target != tab.service {
                 route(url, from: tab)
-                return decisionHandler(.cancel)
-            }
-        }
-        // Sign-in pages see the ordinary browser name; only Gmail itself is asked for its
-        // mobile page.
-        if tab.mobile, action.request.httpMethod == "GET" {
-            let agent = url.host == Provider.google.host(.mail) ? tab.agent : nil
-            if (tab.customUserAgent ?? "").isEmpty != (agent == nil) {
-                tab.customUserAgent = agent
-                tab.load(action.request)
                 return decisionHandler(.cancel)
             }
         }

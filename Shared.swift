@@ -5,24 +5,13 @@ import Foundation
 
 /// How hard MailCal works to stay small.
 enum MemoryMode: Int, CaseIterable {
-    case standard, low, lowest
+    case standard, low
 
-    var label: String {
-        ["Standard: full Gmail, recent views kept ready", "Low: tablet Gmail", "Lowest: phone Gmail, Calendar without icons, one view at a time"][rawValue]
-    }
+    var label: String { ["Keep Running in the Background", "Shrink When the Window Closes"][rawValue] }
     static var saved: MemoryMode {
         MemoryMode(rawValue: UserDefaults.standard.object(forKey: "memory") as? Int ?? MemoryMode.low.rawValue) ?? .low
     }
-    var small: Bool { self != .standard }
-
-    /// Google serves its much lighter mobile Gmail by browser name. Nil means the desktop page.
-    var gmailAgent: String? {
-        switch self {
-        case .standard: return nil
-        case .low: return "Mozilla/5.0 (iPad; CPU OS 12_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/12.1.2 Mobile/15E148 Safari/604.1"
-        case .lowest: return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
-        }
-    }
+    var small: Bool { self == .low }
 }
 
 /// Refuses every redirect, so a request that carries a profile's cookies can never be

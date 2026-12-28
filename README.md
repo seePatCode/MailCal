@@ -71,24 +71,16 @@ the mail site's own settings.
 
 ## Memory
 
-The pages are what cost memory, not the app: Gmail's full page takes around 550 MB.
-**MailCal → Memory Use** chooses how hard to work at that. A change applies to pages
-opened from then on.
+The pages are what cost memory, not the app: Gmail takes around 550 MB. Every page is the
+site's normal desktop version. **MailCal → Memory Use** chooses what happens to them.
 
-| | Gmail | Calendar | Views kept ready | Window closed |
-|---|---|---|---|---|
-| **Standard** | Full page | Full page | The selected one and two recent | Pages close after 15 minutes |
-| **Low** (default) | Google's tablet page | Full page | The selected one, others for a minute | Shrinks after 30 seconds |
-| **Lowest** | Google's phone page, in a narrow column | Full page, icons shown as words | The selected one only | Shrinks after 30 seconds |
-
-- **Shrinking.** In Low and Lowest, 30 seconds after you close the window MailCal replaces
-  itself with MailCalIdle, a small program without WebKit. It keeps the Dock icon, badge and
-  notifications, and turns back into MailCal when you click the icon, a notification or an
-  email link. Your page loads afresh then. Minimising or hiding the window doesn't shrink it.
-- **Tablet and phone Gmail are simpler.** They lack some of the full page's features, and the
-  tablet page opens the top message by itself, which may mark it read. Their mail is counted
-  and announced by the once-a-minute check. An email link still opens the full page. Google
-  could withdraw either page; choose Standard if they stop working.
+- **Shrink When the Window Closes** (default). 30 seconds after you close the window MailCal
+  replaces itself with MailCalIdle, a small program without WebKit. It keeps the Dock icon,
+  badge and notifications, and turns back into MailCal when you click the icon, a notification
+  or an email link. Your page loads afresh then. Minimising or hiding the window doesn't shrink
+  it. While the window is open, views you have left close after a minute.
+- **Keep Running in the Background.** The selected view and two recent ones stay ready, and
+  close only after 15 minutes unused.
 - **Unsaved work.** MailCal skips loading pages and checks for common draft fields and playing
   media before closing a page, and never shrinks while such a page is open. Custom editors,
   uploads and cross-origin frames can hide unsaved work. Save important changes before
@@ -97,8 +89,8 @@ opened from then on.
   unread feed about each Gmail profile that has no full page open. After temporary failures the
   retry delay doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages
   and Messenger have no such feed, so each is opened out of sight every five minutes, one at a
-  time, to read its unread count, then closed: after about 45 seconds in Standard, or once the
-  count settles in the others. Memory use rises by a few hundred megabytes while that happens.
+  time, to read its unread count, then closed: after about 45 seconds, or once the
+  count settles when shrinking is on. Memory use rises by a few hundred megabytes while that happens.
   A new message there can show several minutes late, longer with many accounts, announced by
   its count only.
 
@@ -129,12 +121,10 @@ altogether. Only profiles you have opened yourself are ever checked.
 - **Use one Google account per profile.** Background checking asks about the first
   signed-in Google account in a profile, so adding a second account inside one profile
   gives the wrong unread count. Make a separate profile instead.
-- **In Low and Lowest, MailCal reads its own cookie file.** To ask for the unread feed without
+- **With shrinking on, MailCal reads its own cookie file.** To ask for the unread feed without
   starting WebKit, it reads the cookies WebKit saved for that profile and sends them only to
-  `https://mail.google.com`, refusing redirects. They are not copied anywhere. In Standard,
+  `https://mail.google.com`, refusing redirects. They are not copied anywhere. Otherwise
   WebKit sends them itself.
-- **It names itself as an iPad or iPhone to Gmail** in Low and Lowest, which is how Google
-  chooses the lighter page. Sign-in pages see the usual name.
 - **Notification permission is for the whole app**, not per profile.
 - **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
   view is lost.

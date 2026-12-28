@@ -261,11 +261,6 @@ lean.trimViews()
 spin(1)
 print("Low memory, window open:", leanLeft())
 expect(leanLeft() == ["open", "justLeft", "writing"], "low memory should keep only the selection, recent switches and drafts")
-lean.memory = .lowest
-lean.trimViews()
-spin(1)
-expect(leanLeft() == ["open", "writing"], "Lowest should keep only the selection and drafts")
-lean.memory = .low
 lean.window.orderOut(nil)
 lean.hiddenSince = Date().addingTimeInterval(-10)
 lean.trimViews()
@@ -284,21 +279,26 @@ lean.window.orderOut(nil)
 lean.memory = .standard
 expect(!lean.mayShrink, "Standard mode must never shrink")
 
-// Mobile Gmail reports no count, so the feed keeps counting beside it; the full page takes over.
+// Every mode shows the normal desktop Gmail, and that page keeps its own count.
 lean.memory = .low
-leanView("mail", 5, "clean", .mail)
-let mailProfile = lean.profiles.last!
-expect(lean.pageReportsMail(mailProfile), "full Gmail reports its own count")
-let mailTab = lean.tabs[lean.key(mailProfile, .mail)]!
-mailTab.agent = MemoryMode.low.gmailAgent
-lean.memory = .standard
-expect(!lean.pageReportsMail(mailProfile), "changing mode must not change what an open page is")
+let mailProfile = Profile(id: UUID(), name: "mail")
+lean.profiles.append(mailProfile)
+lean.store = { _ in .nonPersistent() }
+lean.container.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+for mode in MemoryMode.allCases {
+    lean.memory = mode
+    let view = lean.tab(mailProfile, .mail)
+    view.stopLoading()
+    expect((view.customUserAgent ?? "").isEmpty && view.frame.width == 900, "Gmail must be the full page in every mode")
+    expect(lean.pageReportsMail(mailProfile), "full Gmail reports its own count")
+    lean.close(view, key: lean.key(mailProfile, .mail))
+}
+expect(!lean.pageReportsMail(mailProfile), "a closed page reports nothing")
 lean.memory = .low
+lean.lastBurst.removeAll()  // closing that view rightly put off its next check
 lean.sidebarPending = true
 lean.feedArrived(mailProfile.id, status: 200, xml: "<fullcount>4</fullcount>")
-expect(lean.unreadCounts[mailProfile.id] == 4, "feed ignored beside mobile Gmail")
-
-expect(MemoryMode.standard.gmailAgent == nil, "Standard must use full Gmail")
+expect(lean.unreadCounts[mailProfile.id] == 4, "feed ignored with Gmail closed")
 
 // State passed between the two programs.
 lean.opened.insert(mailProfile.id.uuidString)

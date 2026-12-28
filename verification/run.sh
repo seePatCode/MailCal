@@ -3,20 +3,23 @@
 set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work" "$work-app"' EXIT
 git diff --check
 plutil -lint Info.plist
 mkdir "$work/icon"
 cp -R main.swift Shared.swift idle Info.plist build.sh "$work/"
 cp icon/AppIcon.icns "$work/icon/"
-( cd "$work" && sh build.sh && codesign --verify --strict MailCal.app &&
-  stat -f 'Optimized executable: %z bytes' MailCal.app/Contents/MacOS/MailCal )
+cp -R "$work" "$work-app"
+( cd "$work-app" && sh build.sh && codesign --verify --strict MailCal.app &&
+  stat -f 'Optimized executable: %z bytes' MailCal.app/Contents/MacOS/MailCal ) &
+app=$!  # built alongside the tests; a failure is caught by the wait below
 # Replace only the launch sequence. Keep the same classes and embedded scripts.
 mv "$work/main.swift" "$work/source.swift"
 grep -qx 'let app = NSApplication.shared' "$work/source.swift"
 sed '/^let app = NSApplication.shared$/,$d' "$work/source.swift" > "$work/main.swift"
 cat verification/Views.swift >> "$work/main.swift"
 swiftc -warnings-as-errors -o "$work/views" "$work/Shared.swift" "$work/main.swift"
+wait "$app"  # nothing else is running while the timed trials do
 for trial in 1 2 3; do
     echo "Trial $trial/3"
     "$work/views"
