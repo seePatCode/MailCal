@@ -50,12 +50,28 @@ one machine and few samples, so treat these as a guide rather than a gate.
 |---|---|---|
 | Gmail page | 551–622 MB | the same while open |
 | Calendar page | 336 MB | the same while open |
-| Window closed, five minutes: median / mean / peak | 71 / 127 / 621 MB (old build) | 14.5 / 41 / 462 MB |
+| Window closed, five minutes: median / mean / peak | 71 / 127 / 621 MB (old build) | 12.6–14.5 / 41 / 462 MB |
 
 The old build's closed-window figure starts after its pages have expired, using a copy that
 expired them after 30 seconds. The real one holds them for 15 minutes first.
 
-Tried and dropped: Google's tablet page (138–223 MB) and phone page (58–78 MB) save the most
+Time from clicking until something usable, same Mac and accounts, all views signed in. "Before"
+is commit ced68ca (two runs), "after" is later builds on this branch (one to six runs each). The page itself loads no faster; its last picture stands in for it.
+
+| | Before | After: picture | After: page usable |
+|---|---|---|---|
+| Open MailCal on Gmail | 1.45–1.64 s | 0.33–0.54 s | 1.5–2.1 s |
+| Gmail not loaded | 1.24 s | 0.06–0.08 s | 1.0–1.7 s |
+| Calendar not loaded | 0.74–0.88 s | 0.03–0.07 s | 0.45–0.86 s |
+| Messenger not loaded | 2.3–2.6 s | 0.06 s | 2.9–3.3 s |
+| Any view already loaded | 0.01–0.03 s | not needed | 0.01–0.04 s |
+| One message, Gmail not loaded | not possible | 0.54–0.58 s (the message) | 2.7–3.9 s |
+
+"Keep Every Page Ready" loaded seven views and settled near 3.8 GB with 70% of memory still
+free. "Quit When the Window Closes" left no process 40 seconds after closing.
+
+Tried and dropped: drawing hidden pages at normal instead of Retina resolution. macOS already
+returned about 320 MB when the window was hidden; this added about 30 MB. Google's tablet page (138–223 MB) and phone page (58–78 MB) save the most
 memory of anything, but are much less usable than the full page. Lockdown Mode saved about
 210 MB on full Gmail but turns off web fonts, left Messages blank and Messenger unfinished.
 Blocking Gmail's side-panel hosts and turning off single JIT tiers saved nothing measurable.
