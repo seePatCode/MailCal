@@ -7,7 +7,7 @@ trap 'rm -rf "$work" "$work-app"' EXIT
 git diff --check
 plutil -lint Info.plist
 mkdir "$work/icon"
-cp -R main.swift Shared.swift Frames.swift idle Info.plist build.sh "$work/"
+cp -R *.swift idle Info.plist build.sh "$work/"
 cp icon/AppIcon.icns "$work/icon/"
 cp -R "$work" "$work-app"
 ( cd "$work-app" && sh build.sh && codesign --verify --strict MailCal.app &&
@@ -18,7 +18,7 @@ mv "$work/main.swift" "$work/source.swift"
 grep -qx 'let app = NSApplication.shared' "$work/source.swift"
 sed '/^let app = NSApplication.shared$/,$d' "$work/source.swift" > "$work/main.swift"
 cat verification/Views.swift >> "$work/main.swift"
-swiftc -warnings-as-errors -o "$work/views" "$work/Shared.swift" "$work/Frames.swift" "$work/main.swift"
+swiftc -warnings-as-errors -o "$work/views" "$work/Shared.swift" "$work/DockMenu.swift" "$work/Frames.swift" "$work/Preview.swift" "$work/main.swift"
 wait "$app"  # nothing else is running while the timed trials do
 for trial in 1 2 3; do
     echo "Trial $trial/3"

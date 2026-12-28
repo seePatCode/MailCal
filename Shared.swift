@@ -120,7 +120,7 @@ func xmlText(_ tag: String, in xml: String) -> String? {
     return text
 }
 
-struct FeedEntry { var id: String, from: String, subject: String }
+struct FeedEntry: Codable, Equatable { var id: String, from: String, subject: String }
 
 /// The unread total and entries in a Gmail feed, or nil if this isn't one.
 func parseFeed(_ xml: String) -> (count: Int, entries: [FeedEntry])? {
@@ -130,6 +130,30 @@ func parseFeed(_ xml: String) -> (count: Int, entries: [FeedEntry])? {
             FeedEntry(id: $0, from: xmlText("name", in: entry) ?? "New mail", subject: xmlText("title", in: entry) ?? "")
         }
     })
+}
+
+/// The unread mail the Dock menu lists: senders and subjects from the last feed, per profile.
+/// Kept in a file only this user can read, and removed with the profile or its sign-in.
+enum UnreadList {
+    static var file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MailCal/unread.json")
+
+    static func load() -> [String: [FeedEntry]] {
+        (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: [FeedEntry]].self, from: $0) } ?? [:]
+    }
+
+    static func set(_ entries: [FeedEntry], for id: String) {
+        var all = load()
+        let kept = entries.prefix(6).map { FeedEntry(id: $0.id, from: String($0.from.prefix(80)), subject: String($0.subject.prefix(160))) }
+        guard all[id] ?? [] != kept else { return }
+        all[id] = kept.isEmpty ? nil : kept
+        guard let data = try? JSONEncoder().encode(all) else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let draft = file.appendingPathExtension("new")
+        try? FileManager.default.removeItem(at: draft)
+        guard FileManager.default.createFile(atPath: draft.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return }
+        rename(draft.path, file.path)
+    }
 }
 
 // Each account backs off independently. Healthy feeds still run on every tick.
@@ -206,6 +230,7 @@ struct Handoff: Codable {
         if (300..<400).contains(status) || status == 401 || status == 403 {
             signedOut.insert(id)
             counts["\(id)/0"] = 0
+            UnreadList.set([], for: id)
             return []
         }
         guard status == 200, let feed = parseFeed(xml) else {
@@ -215,6 +240,7 @@ struct Handoff: Codable {
         }
         strikes[id] = nil
         counts["\(id)/0"] = min(feed.count, 99_999)
+        UnreadList.set(feed.entries, for: id)
         let known = seen[id]
         seen[id] = Set(feed.entries.map(\.id))
         return known.map { known in feed.entries.filter { !known.contains($0.id) } } ?? []

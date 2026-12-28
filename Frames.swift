@@ -19,7 +19,8 @@ let readinessScript = """
   case 'mail.google.com':
     if (!/^\\/mail\\//.test(location.pathname)) return 'other';
     home = /^(#inbox)?$/.test(location.hash);
-    ready = !seen('#loading') && (home ? seen('[role="main"] tr.zA, [role="main"] td.TC') : seen('[role="main"]'));
+    ready = !seen('#loading') && (home ? seen('[role="main"] tr.zA, [role="main"] td.TC')
+      : /\\/[0-9a-zA-Z]{12,}$/.test(location.hash) ? seen('[role="main"] h2.hP') : seen('[role="main"]'));
     break;
   case 'calendar.google.com':
     if (!/^\\/calendar\\//.test(location.pathname)) return 'other';
@@ -182,7 +183,10 @@ extension AppDelegate {
         guard !tab.ready else { return }
         tab.ready = true
         reveal(tab)
-        if tab === currentTab { dropFrame(animated: true) }
+        if tab === currentTab {
+            dropFrame(animated: true)
+            dropPreview()
+        }
     }
 
     /// Takes a new picture of a view that is on screen and showing its main list.

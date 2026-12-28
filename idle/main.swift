@@ -148,6 +148,14 @@ final class Idle: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
 
     @objc func open() { wake() }
 
+    /// Built when the icon is right-clicked, from what the last check saved.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        Handoff.load().map { unreadMenu($0, target: self, action: #selector(openFromDock(_:))) }
+    }
+    @objc func openFromDock(_ sender: NSMenuItem) {
+        if let nid = sender.representedObject as? String { wake(["--notification", nid]) }
+    }
+
     func applicationWillTerminate(_ note: Notification) { checker?.terminate() }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

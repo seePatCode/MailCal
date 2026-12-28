@@ -1,0 +1,152 @@
+import AppKit
+import WebKit
+
+// Opening one message, from a notification or the Dock menu: Gmail's print page shows it
+// almost at once, and the full Gmail takes its place as soon as it has the message open.
+
+/// The hexadecimal message number Gmail's pages use, from a feed entry's id.
+func messageNumber(_ feedID: String) -> String? {
+    guard feedID.hasPrefix("tag:gmail.google.com,"), let last = feedID.split(separator: ":").last,
+          let n = UInt64(last) else { return nil }
+    return String(n, radix: 16)
+}
+
+/// A page with only one conversation in it. Its own scripts never run.
+final class MessagePreview: WKWebView, WKNavigationDelegate {
+    var opened: ((URL) -> Void)?   // a link in the message was clicked
+    var shown: (() -> Void)?
+    var gone: (() -> Void)?        // it could not be shown; Gmail itself carries on
+
+    /// Plain system type on a clean sheet, in place of the print page's bare tables. Mail is
+    /// designed for white paper, so the sheet stays white whatever the window around it is.
+    static let style = """
+    (function () {
+      if (location.hostname !== 'mail.google.com') return;
+      var css = document.createElement('style');
+      css.textContent = `
+        html { background: ButtonFace; color-scheme: light dark; }
+        body { margin: 0; padding: 26px 32px 60px; background: transparent !important; color: CanvasText; }
+        body, td, div, p, a, font { font-family: -apple-system, system-ui, sans-serif; }
+        .bodycontainer > table, hr { display: none; }
+        .maincontent { max-width: 860px; margin: 0 auto; }
+        .maincontent > table:not(.message) font[size="+1"] { font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+        .maincontent > table:not(.message) font[size="-1"] { font-size: 12px; opacity: .55; }
+        table.message { margin-top: 18px; padding: 18px 22px 8px; background: #fff; color: #1d1d1f; color-scheme: light;
+                        border-radius: 12px; box-shadow: 0 0 0 .5px rgba(0,0,0,.14), 0 1px 3px rgba(0,0,0,.08); }
+        table.message > tbody > tr > td > font { font-size: 13px; }
+        table.message .recipient { color: #6e6e73; font-size: 12px; }
+        table.message img { max-width: 100%; }`;
+      (document.head || document.documentElement).appendChild(css);
+    })()
+    """
+
+    static func address(_ number: String) -> URL {
+        URL(string: "https://mail.google.com/mail/u/0/?ui=2&view=pt&search=all&th=\(number)")!
+    }
+
+    init(_ number: String, store: WKWebsiteDataStore, frame: NSRect) {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = store
+        cfg.applicationNameForUserAgent = "Version/18.5 Safari/605.1.15"
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        cfg.userContentController.addUserScript(WKUserScript(source: MessagePreview.style, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        super.init(frame: frame, configuration: cfg)
+        autoresizingMask = [.width, .height]
+        alphaValue = 0
+        navigationDelegate = self
+        load(URLRequest(url: MessagePreview.address(number)))
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        if action.navigationType == .linkActivated {
+            if let url { opened?(url) }
+            return decisionHandler(.cancel)
+        }
+        let print = url?.scheme == "https" && url?.host == "mail.google.com" && url?.query?.contains("view=pt") == true
+        guard action.targetFrame?.isMainFrame == true, print else {
+            if action.targetFrame?.isMainFrame == true { gone?() }  // sent to sign in, for instance
+            return decisionHandler(.cancel)
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let ok = (response.response as? HTTPURLResponse)?.statusCode == 200 && response.canShowMIMEType
+        if !ok { gone?() }
+        decisionHandler(ok ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        evaluateJavaScript("!!document.querySelector('table.message')") { [weak self] there, _ in
+            if there as? Bool == true { self?.shown?() } else { self?.gone?() }
+        }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { gone?() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { gone?() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { gone?() }
+}
+
+extension AppDelegate {
+    /// Brings one message forward in the full Gmail, showing it straight away if Gmail has to
+    /// load first.
+    func openMail(_ p: Profile, _ number: String) {
+        guard let i = profiles.firstIndex(where: { $0.id == p.id }) else { return }
+        let k = key(p, .mail)
+        current = i
+        service = .mail
+        early.remove(k)
+        if let open = tabs[k], open.ready, open.url?.host == Provider.google.host(.mail) {
+            open.evaluateJavaScript("location.hash = '#all/\(number)'")
+            return show()
+        }
+        if let open = tabs[k] { close(open, key: k) }  // still loading, so nothing is lost
+        _ = tab(p, .mail, at: URL(string: "https://mail.google.com/mail/u/0/#all/\(number)")!)
+        show()
+        preview(p, number)
+    }
+
+    func preview(_ p: Profile, _ number: String) {
+        dropFrame(animated: false)
+        dropPreview()
+        guard let under = tabs[key(p, .mail)] else { return }
+        let view = MessagePreview(number, store: store(p.id), frame: container.bounds)
+        view.pageZoom = zoom
+        view.opened = { [weak self, weak under] url in
+            guard let self, let under else { return }
+            if url.scheme?.lowercased() == "mailto" { self.compose(url, in: p) } else { self.openInChrome(url, from: under) }
+        }
+        view.gone = { [weak self, weak view] in if self?.messagePreview === view { self?.dropPreview() } }
+        view.shown = { [weak self, weak view] in
+            guard let self, let view, self.messagePreview === view else { return }
+            view.alphaValue = 1
+            self.updatePlaceholder()
+            self.updateProgress()
+        }
+        container.addSubview(view, positioned: .below, relativeTo: progressBar)
+        messagePreview = view
+    }
+
+    func dropPreview() {
+        guard let view = messagePreview else { return }
+        messagePreview = nil
+        view.navigationDelegate = nil
+        view.stopLoading()
+        view.removeFromSuperview()
+        updatePlaceholder()
+    }
+
+    // MARK: Dock menu
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        unreadMenu(handoff(), target: self, action: #selector(openFromDock(_:)))
+    }
+
+    @objc func openFromDock(_ sender: NSMenuItem) {
+        guard let nid = sender.representedObject as? String else { return }
+        openNotification(nid)
+    }
+}

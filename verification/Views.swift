@@ -1,5 +1,6 @@
 // Linked with production code in a separate process. No sign-in, account loads or network.
 let app = NSApplication.shared
+UnreadList.file = FileManager.default.temporaryDirectory.appendingPathComponent("mailcal-unread-\(getpid()).json")
 let subject = AppDelegate()
 subject.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
 subject.service = .calendar
@@ -389,6 +390,28 @@ lean.sidebarPending = true
 lean.feedArrived(mailProfile.id, status: 200, xml: "<fullcount>4</fullcount>")
 expect(lean.unreadCounts[mailProfile.id] == 4, "feed ignored with Gmail closed")
 
+// The Dock menu lists unread mail and chats; each entry opens exactly that message.
+expect(messageNumber("tag:gmail.google.com,2004:1311768467463790320") == "123456789abcdef0", "message number")
+for bad in ["", "255", "tag:gmail.google.com,2004:", "tag:evil.test,2004:255", "tag:gmail.google.com,2004:1/../x"] {
+    expect(messageNumber(bad) == nil, "accepted a message id of " + bad)
+}
+var listed = Handoff()
+let dockA = Handoff.Account(id: UUID(), google: true, name: "Home", hidden: false, opened: true, chats: [3])
+let dockB = Handoff.Account(id: UUID(), google: true, name: "Quiet", hidden: true, opened: true, chats: [])
+listed.accounts = [dockA, dockB]
+listed.counts = ["\(dockA.id.uuidString)/0": 7, "\(dockA.id.uuidString)/3": 2, "\(dockB.id.uuidString)/0": 1]
+let many = (1...7).map { FeedEntry(id: "tag:gmail.google.com,2004:\($0)", from: "Sender \($0)", subject: String(repeating: "long\n ", count: 40)) }
+UnreadList.set(many, for: dockA.id.uuidString)
+UnreadList.set(many, for: dockB.id.uuidString)
+let dock = unreadMenu(listed, target: lean, action: #selector(AppDelegate.openFromDock(_:)))
+let lines = dock.items.filter { $0.action != nil }
+expect(lines.count == 6 && lines[0].representedObject as? String == "\(dockA.id.uuidString)|0|feed.\(many[0].id)", "Dock entries")
+expect(lines.allSatisfy { $0.title.count <= 64 && !$0.title.contains("\n") } && lines[5].title == "Messenger — 2 unread", "Dock titles")
+expect(!dock.items.contains { $0.title == "Quiet" }, "a hidden profile's mail was listed")
+expect((try! FileManager.default.attributesOfItem(atPath: UnreadList.file.path)[.posixPermissions] as! NSNumber).intValue == 0o600, "unread list readable by others")
+_ = listed.feedArrived(dockA.id.uuidString, status: 302, xml: "", at: start)
+expect(UnreadList.load()[dockA.id.uuidString] == nil, "signing out left subjects behind")
+
 // State passed between the two programs.
 lean.opened.insert(mailProfile.id.uuidString)
 lean.textCounts[lean.key(mailProfile, .messenger)] = 2
@@ -439,4 +462,5 @@ lean.askTexts(textsTab)
 spin(0.5)
 expect(lean.textCounts[lean.key(texter, .messages)] == 2, "Messages count not read from an unseen page")
 print("PASS low-memory modes")
+try? FileManager.default.removeItem(at: UnreadList.file)
 exit(0)

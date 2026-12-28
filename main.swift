@@ -546,6 +546,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var memory = MemoryMode.saved
     var frames = Frames()
     var frameView: FrameView?                 // the last picture of a view, over it while it loads
+    var messagePreview: MessagePreview?       // one message, over Gmail while it loads
     var aimedAt: String?                      // the view whose sidebar button the pointer is on
     var early: Set<String> = []               // views loading only because the pointer rested there
     let headStartLimit: TimeInterval = 8
@@ -1321,7 +1322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     var currentTab: Tab? { tabs[key(profiles[current], service)] }
 
-    func tab(_ p: Profile, _ s: Service) -> Tab {
+    func tab(_ p: Profile, _ s: Service, at address: URL? = nil) -> Tab {
         let k = key(p, s)
         if let existing = tabs[k] { return existing }
         let cfg = WKWebViewConfiguration()
@@ -1370,7 +1371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tabs[k] = t
         if answered == nil { watch(t) }
         if s == .mail { signedOut.remove(p.id) }
-        t.load(URLRequest(url: p.kind.home(s)))
+        t.load(URLRequest(url: address ?? p.kind.home(s)))
         return t
     }
 
@@ -1394,6 +1395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         lastShown = active
+        dropPreview()
         showFrame(for: active)
         if findBar.isHidden { window.makeFirstResponder(active) }
         updateTitle()
@@ -1478,7 +1480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func updatePlaceholder() {
-        guard let tab = currentTab, !tab.revealed, frameView == nil || tab.failure != nil else {
+        guard let tab = currentTab, !tab.revealed, frameView == nil && messagePreview?.alphaValue != 1 || tab.failure != nil else {
             loadingMark.stop()
             placeholder.isHidden = true
             return
@@ -1508,7 +1510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     /// A thin accent-coloured bar along the top of the page while it loads.
     func updateProgress() {
-        guard let tab = currentTab, tab.revealed || frameView != nil else {
+        guard let tab = currentTab, tab.revealed || frameView != nil || messagePreview?.alphaValue == 1 else {
             progressBar.isHidden = true
             return
         }
@@ -1584,6 +1586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tab.alphaValue = 0
         if tab === currentTab {
             dropFrame(animated: false)
+            dropPreview()
             updatePlaceholder()
             updateProgress()
             updateTint()
@@ -1937,8 +1940,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// WebKit sends the profile's own cookies itself; the app never handles them here.
     func checkFeed(_ p: Profile) {
         guard backgroundCheck, p.kind == .google, opened.contains(p.id.uuidString),
-              !signedOut.contains(p.id), !feedUnsupported.contains(p.id),
-              !pageReportsMail(p) else { return }
+              !signedOut.contains(p.id), !feedUnsupported.contains(p.id) else { return }
+        // An open page keeps its own count. Only the Dock menu's list is brought up to date.
+        guard !pageReportsMail(p) else {
+            if memory.small, answered == nil {
+                fetchGmailFeed(p.id, whole: wholeInboxFeed.contains(p.id.uuidString)) { status, xml in
+                    guard status == 200, let feed = parseFeed(xml) else { return }
+                    DispatchQueue.main.async { if self.opened.contains(p.id.uuidString) { UnreadList.set(feed.entries, for: p.id.uuidString) } }
+                }
+            }
+            return
+        }
         if let retry = feedRetries[p.id], retry.due > Date() { return }
         guard feedViews[p.id] == nil, !feedsAsked.contains(p.id) else { return }
         let whole = wholeInboxFeed.contains(p.id.uuidString)
@@ -2012,6 +2024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if (300..<400).contains(status) || status == 401 || status == 403 {  // signed out
             signedOut.insert(id)
             unreadCounts[id] = 0
+            UnreadList.set([], for: id.uuidString)
             return refreshUnread()
         }
         guard status == 200, let (count, entries) = parseFeed(xml) else {
@@ -2022,6 +2035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return
         }
         feedStrikes[id] = nil
+        UnreadList.set(entries, for: id.uuidString)
         // Settle which feed agrees with the count the inbox page last showed.
         if let check = calibrating[id] {
             let switchFeed = {
@@ -2198,6 +2212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func forgetAccount(_ p: Profile) {
         dropTabs(p)
         frames.forget(p.id.uuidString)
+        UnreadList.set([], for: p.id.uuidString)
         avatars[p.id] = nil
         avatarURLs[p.id.uuidString] = nil
         UserDefaults.standard.set(avatarURLs, forKey: "avatarURLs")
@@ -2501,6 +2516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard parts.count == 3, let pid = UUID(uuidString: parts[0]),
               let index = profiles.firstIndex(where: { $0.id == pid }),
               let raw = Int(parts[1]), let target = Service(rawValue: raw) else { return }
+        // A message the feed announced: open that one. A page's own notification is handled below.
+        if target == .mail, notificationFrames[nid] == nil, parts[2].hasPrefix("feed."), profiles[index].kind == .google,
+           let number = messageNumber(String(parts[2].dropFirst(5))) { return openMail(profiles[index], number) }
         current = index
         service = target
         show()
