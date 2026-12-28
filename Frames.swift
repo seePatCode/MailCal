@@ -183,6 +183,7 @@ extension AppDelegate {
         guard !tab.ready else { return }
         tab.ready = true
         reveal(tab)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.warmNext() }
         if tab === currentTab {
             dropFrame(animated: true)
             dropPreview()
@@ -237,7 +238,7 @@ extension AppDelegate {
     /// Loads a view that will probably be opened. It is thrown away if it isn't, soon after.
     func headStart(_ p: Profile, _ s: Service) {
         let k = key(p, s)
-        guard tabs[k] == nil, early.isEmpty, !shortOfMemory, opened.contains(p.id.uuidString) else { return }
+        guard tabs[k] == nil, early.isEmpty, !shortOfMemory, freeMemory() > 15, opened.contains(p.id.uuidString) else { return }
         let seen = feedSeen[p.id]
         early.insert(k)
         let view = tab(p, s)
@@ -245,6 +246,19 @@ extension AppDelegate {
             guard let self, self.early.remove(k) != nil, let view, self.tabs[k] === view else { return }
             self.close(view, key: k)
             if s == .mail { self.feedSeen[p.id] = self.feedSeen[p.id] ?? seen }
+        }
+    }
+
+    /// In "Keep Every Page Ready", loads the views you haven't opened yet, one at a time and
+    /// only while there is plenty of memory to spare.
+    func warmNext() {
+        guard memory == .ready, answered == nil, !shortOfMemory, freeMemory() > 40, window.isVisible,
+              tabs.values.allSatisfy(\.ready) else { return }
+        for p in profiles where opened.contains(p.id.uuidString) && !signedOut.contains(p.id) {
+            for s in [Service.mail, .calendar] + p.chats where tabs[key(p, s)] == nil {
+                _ = tab(p, s)
+                return
+            }
         }
     }
 }

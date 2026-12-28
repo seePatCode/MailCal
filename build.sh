@@ -6,6 +6,8 @@ APP=MailCal.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
+mkdir -p "$APP/Contents/Library/LaunchAgents"
+cp idle/local.mailcal.check.plist "$APP/Contents/Library/LaunchAgents/"
 [ -f icon/AppIcon.icns ] && cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Match LSMinimumSystemVersion in Info.plist; newer toolchains otherwise target their own macOS.
 TARGET="$(uname -m)-apple-macos14.0"

@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import ServiceManagement
 import UserNotifications
 
 // MailCal: a minimal shell around Gmail and Google Calendar.
@@ -510,7 +511,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let idleLimit: TimeInterval = 15 * 60     // a view unseen for this long is closed
     /// Pages with no cheap feed (chats, Hostinger mail) are not kept loaded. Each is
     /// opened out of sight for a short burst every few minutes to read its count.
-    let burstEvery: TimeInterval = 5 * 60
     let burstLength: TimeInterval = 45
     var lastBurst: [String: Date] = [:]       // by view key
     var bursting: Set<String> = []            // views open only for a check
@@ -544,6 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var pendingMailto: URL?
     var pendingNotification: String?
     var memory = MemoryMode.saved
+    let checkAgent = SMAppService.agent(plistName: "local.mailcal.check.plist")
     var frames = Frames()
     var frameView: FrameView?                 // the last picture of a view, over it while it loads
     var messagePreview: MessagePreview?       // one message, over Gmail while it loads
@@ -876,6 +877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         for mode in MemoryMode.allCases {
             let entry = item(mode.label, #selector(setMemory(_:)), tag: mode.rawValue)
             entry.state = mode == memory ? .on : .off
+            entry.toolTip = mode.help
             modes.addItem(entry)
         }
         memoryItem.submenu = modes
@@ -1680,11 +1682,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             .sorted { $0.value.lastActive > $1.value.lastActive }
         for (rank, entry) in others.enumerated() {
             let age = now.timeIntervalSince(entry.value.lastActive)
-            if underPressure || age > idleLimit || (memory.small && hidden && age > idleGrace) || (rank >= (memory.small ? 0 : 2) && age >= 60) {
+            if underPressure || memory != .ready && (age > idleLimit || (memory.small && hidden && age > idleGrace) || (rank >= (memory.small ? 0 : 2) && age >= 60)) {
                 checkIdle(entry.value, key: entry.key)
             }
         }
-        if let since = hiddenSince, now.timeIntervalSince(since) > (memory.small && !window.isMiniaturized && !NSApp.isHidden ? idleGrace : idleLimit), let tab = currentTab {
+        if underPressure || memory != .ready, let since = hiddenSince, now.timeIntervalSince(since) > (memory.small && !window.isMiniaturized && !NSApp.isHidden ? idleGrace : idleLimit), let tab = currentTab {
             checkIdle(tab, key: key(profiles[current], service))
         }
     }
@@ -1709,6 +1711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         calibrating.removeAll()
         saveState()
         handoff().save()
+        if memory == .none { return NSApp.terminate(nil) }  // macOS runs the checks from here
         become("MailCalIdle")
     }
 
@@ -1739,7 +1742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let idle = NSRunningApplication.runningApplications(withBundleIdentifier: "local.mailcal")
             .filter { $0.processIdentifier != getpid() && $0.executableURL?.lastPathComponent == "MailCalIdle" }
         idle.forEach { $0.terminate() }
-        guard CommandLine.arguments.contains("--resumed") || !idle.isEmpty, let h = Handoff.load() else { return }
+        guard CommandLine.arguments.contains("--resumed") || !idle.isEmpty || memory == .none, let h = Handoff.load() else { return }
         for p in profiles {
             let id = p.id.uuidString
             unreadCounts[p.id] = h.counts["\(id)/0"]
@@ -1814,15 +1817,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         trimViews()
         shrinkIfIdle()
         for t in tabs.values where t.stale && !onScreen(t) { refreshIfStale(t) }  // a draft may be gone now
+        warmNext()
         guard backgroundCheck else { return }
         // One burst at a time, the longest-waiting view first, so checks never pile up.
+        let every = pageCheckInterval()
         var due: [(Profile, Service, Date)] = []
         for p in profiles where opened.contains(p.id.uuidString) {
             var wanted = p.chats
             if !signedOut.contains(p.id), p.kind != .google || feedUnsupported.contains(p.id) { wanted.append(.mail) }
+            guard let every else { break }
             for s in wanted where tabs[key(p, s)] == nil {
                 let last = lastBurst[key(p, s)] ?? .distantPast
-                if now.timeIntervalSince(last) >= burstEvery { due.append((p, s, last)) }
+                if now.timeIntervalSince(last) >= every { due.append((p, s, last)) }
             }
         }
         if bursting.isEmpty, let next = due.min(by: { $0.2 < $1.2 }) { burst(next.0, next.1) }
@@ -2468,6 +2474,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     @objc func setMemory(_ sender: NSMenuItem) {
         guard let mode = MemoryMode(rawValue: sender.tag), mode != memory else { return }
+        do {
+            // Only the last choice needs macOS to start anything, so only it is registered.
+            if mode == .none { try checkAgent.register() } else if memory == .none { try checkAgent.unregister() }
+        } catch {
+            guard mode != .none else {
+                let alert = NSAlert()
+                alert.messageText = "macOS didn't allow the background check"
+                alert.informativeText = error.localizedDescription + "\nYou can allow it in System Settings → General → Login Items & Extensions."
+                alert.runModal()
+                return
+            }
+            NSLog("MailCal: couldn't remove the background check (%@)", error.localizedDescription)
+        }
         memory = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "memory")
         sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }

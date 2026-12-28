@@ -368,6 +368,24 @@ expect(!lean.mayShrink, "an open window must never shrink")
 lean.window.orderOut(nil)
 lean.memory = .standard
 expect(!lean.mayShrink, "Standard mode must never shrink")
+lean.memory = .none
+expect(lean.mayShrink, "an empty closed window should quit")
+
+// Keeping every page ready: age never closes a page, only memory pressure does.
+lean.memory = .ready
+for name in ["r1", "r2", "r3", "r4", "r5"] { leanView(name, 7200, "clean") }
+leanReady()
+lean.trimViews()
+spin(1)
+expect(leanLeft().count == 5 && !lean.mayShrink, "a ready page was closed for its age")
+lean.trimViews(underPressure: true)
+spin(1)
+expect(leanLeft() == [], "ready pages outlived memory pressure with the window closed")
+
+// Chats are opened less often when nobody is there, and never behind a locked screen.
+expect(pageCheckInterval(idle: 10, locked: false) == 300 && pageCheckInterval(idle: 301, locked: false) == 900
+       && pageCheckInterval(idle: 10, locked: true) == nil, "chat check pace")
+expect((1...100).contains(freeMemory()), "free memory reading")
 
 // Every mode shows the normal desktop Gmail, and that page keeps its own count.
 lean.memory = .low

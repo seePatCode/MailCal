@@ -1,17 +1,49 @@
+import CoreGraphics
 import Foundation
 
 // Used by both programs in the bundle: MailCal (the window, with WebKit) and MailCalIdle
 // (what runs while the window is closed). Nothing here may import AppKit or WebKit.
 
-/// How hard MailCal works to stay small.
+/// What happens to pages that aren't on screen. The raw values are saved, so they stay put.
 enum MemoryMode: Int, CaseIterable {
-    case standard, low
+    case ready = 3, standard = 0, low = 1, none = 2
 
-    var label: String { ["Keep Running in the Background", "Shrink When the Window Closes"][rawValue] }
+    var label: String {
+        switch self {
+        case .ready: return "Keep Every Page Ready"
+        case .standard: return "Keep Recent Pages Ready"
+        case .low: return "Shrink When the Window Closes"
+        case .none: return "Quit When the Window Closes, Still Check Mail"
+        }
+    }
+    var help: String {
+        switch self {
+        case .ready: return "Fastest. Loads your views ahead and keeps them until macOS runs short of memory."
+        case .standard: return "Keeps the view you're in and two recent ones for 15 minutes."
+        case .low: return "Uses about 14 MB while closed, with the Dock icon and badge still there."
+        case .none: return "Uses nothing while closed. macOS starts a brief check each minute. No Dock badge."
+        }
+    }
     static var saved: MemoryMode {
         MemoryMode(rawValue: UserDefaults.standard.object(forKey: "memory") as? Int ?? MemoryMode.low.rawValue) ?? .low
     }
-    var small: Bool { self == .low }
+    /// Whether everything WebKit holds is let go once the window has been closed a while.
+    var small: Bool { self == .low || self == .none }
+}
+
+/// How often pages with no cheap feed (chats, Hostinger mail) are opened to be counted: often
+/// while you are at the Mac, seldom once you leave, and not at all behind a locked screen.
+/// Nil means not now. The first check after you return is due at once.
+func pageCheckInterval(idle: TimeInterval = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!),
+                       locked: Bool = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false) -> TimeInterval? {
+    if locked { return nil }
+    return idle < 300 ? 300 : 900
+}
+
+/// How much memory macOS says is still free, 0 to 100.
+func freeMemory() -> Int {
+    var level: Int32 = 0, size = MemoryLayout<Int32>.size
+    return sysctlbyname("kern.memorystatus_level", &level, &size, nil, 0) == 0 ? Int(level) : 0
 }
 
 /// Refuses every redirect, so a request that carries a profile's cookies can never be

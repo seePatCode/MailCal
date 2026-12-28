@@ -5,8 +5,6 @@ import UserNotifications
 // the badge and notification clicks, and starts a short-lived copy of itself each minute
 // to check for mail. It never loads WebKit. Opening the window turns it back into MailCal.
 
-let burstEvery: TimeInterval = 5 * 60
-
 /// Opens a page out of sight in a separate, short-lived MailCal and returns what it read.
 func askWebKit(_ arguments: [String], limit: TimeInterval) -> String? {
     let p = Process(), out = Pipe()
@@ -79,7 +77,7 @@ func check() {
                      several ? a.name : nil, sound: state.sound)
         }
     }
-    guard let key = state.dueBurst(at: now, every: burstEvery) else { return }
+    guard let key = pageCheckInterval().flatMap({ state.dueBurst(at: now, every: $0) }) else { return }
     state.lastBurst[key] = now
     state.save()
     guard let n = askWebKit(["--count", key], limit: 60).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return }
@@ -92,6 +90,21 @@ func check() {
                  parts[1] == "0" ? "New mail" : "New in \(parts[1] == "2" ? "Messages" : "Messenger")",
                  "\(n) unread", several ? a.name : nil, sound: state.sound)
     }
+}
+
+/// Started by macOS each minute when MailCal is set to quit with its window. It steps aside
+/// as soon as MailCal itself is running, so the two never use a stored sign-in together.
+if CommandLine.arguments.contains("--agent") {
+    func inUse() -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "local.mailcal").contains { $0.processIdentifier != getpid() && $0.activationPolicy == .regular }
+    }
+    guard MemoryMode.saved == .none, !inUse() else { exit(0) }
+    let watch = DispatchSource.makeTimerSource(queue: .global())
+    watch.schedule(deadline: .now() + 0.5, repeating: 0.5)
+    watch.setEventHandler { if inUse() { exit(0) } }
+    watch.resume()
+    check()
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--check") {
