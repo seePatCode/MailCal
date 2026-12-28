@@ -33,7 +33,7 @@ final class MessagePreview: WKWebView, WKNavigationDelegate {
         .maincontent { max-width: 720px; margin: 0 auto; }
         .maincontent > table:not(.message) { margin: 0 0 20px 22px; }
         .maincontent > table:not(.message) font[size="+1"] b { font-size: 22px; font-weight: 600; line-height: 1.3; }
-        .maincontent > table:not(.message) font[size="-1"] { font-size: 12px; color: var(--quiet); }
+        .maincontent > table:not(.message) font[size="-1"] { display: inline-block; margin-top: 5px; font-size: 12px; color: var(--quiet); }
         table.message { margin-top: 12px; padding: 18px 22px 10px; background: #fff; color: #1d1d1f; color-scheme: light;
                         border-radius: 12px; box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.06); }
         table.message > tbody > tr:first-child font { font-size: 13px; color: #6e6e73; }
@@ -44,7 +44,7 @@ final class MessagePreview: WKWebView, WKNavigationDelegate {
         table.message > tbody > tr > td > table > tbody > tr > td > div > font { font-size: 14px; line-height: 1.5; }
         table.message img { max-width: 100%; }
         @media (prefers-color-scheme: dark) {
-          table.message.plain { background: #2c2c2e; color: #f2f2f7; color-scheme: dark; box-shadow: none; }
+          table.message.plain { background: #2c2c2e; color: #f2f2f7; color-scheme: dark; box-shadow: 0 0 0 1px rgba(255,255,255,.08); }
           table.message.plain > tbody > tr:first-child b { color: #f2f2f7; }
           table.message.plain > tbody > tr:first-child font, table.message.plain .recipient { color: #a1a1a6; }
           table.message.plain a:link { color: #6cb0ff; }

@@ -299,6 +299,31 @@ let plainEdge = framed.topEdge(of: canvas(wide, tall, flat: true))
 expect(plainEdge.map { $0.redComponent > 0.95 && abs($0.greenComponent - 0.5) < 0.05 } == true, "page edge colour")
 expect(framed.topEdge(of: canvas(wide, tall, flat: false)) == nil, "took one colour from a many-coloured edge")
 
+// What a page says about itself, on its own address.
+func readiness(_ html: String, _ address: String) -> String {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), configuration: config)
+    page.loadHTMLString("<!doctype html><body>" + html, baseURL: URL(string: address)!)
+    while page.isLoading { spin(0.02) }
+    var answer: String?
+    page.evaluateJavaScript(readinessScript) { r, e in answer = r as? String ?? "\(String(describing: e))" }
+    while answer == nil { spin(0.02) }
+    return answer!
+}
+let rows = "<div role=main><table><tr class=zA><td>one</table></div>"
+let gmailHome = "https://mail.google.com/mail/u/0/", oneMail = gmailHome + "#all/19a2b3c4d5e6f708"
+let pages: [[String]] = [
+    ["", gmailHome, "wait"], [rows, gmailHome, "home"], [rows + "<div id=loading>Loading</div>", gmailHome, "wait"],
+    [rows + "<div role=dialog>New message</div>", gmailHome, "ready"], [rows, oneMail, "wait"],
+    ["<div role=main><h2 class=hP>Subject</h2></div>", oneMail, "ready"],
+    ["<mat-dialog-container style='display:block'>Use here?</mat-dialog-container>", "https://messages.google.com/web/conversations", "ready"],
+    ["Sign in", "https://accounts.google.com/", "other"], ["<input type=password>", "https://www.messenger.com/", "other"]]
+for page in pages {
+    let got = readiness(page[0], page[1])
+    expect(got == page[2], "readiness of \(page[1]): \(got), not \(page[2])")
+}
+
 // The message preview: a reply address is hidden only when it is really the sender's.
 let sheet = WKWebViewConfiguration()
 sheet.websiteDataStore = .nonPersistent()

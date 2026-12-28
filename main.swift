@@ -480,6 +480,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let retryButton = NSButton(title: "Try Again", target: nil, action: nil)
     let progressBar = NSView()
     let divider = NSView()
+    let railTint = NSView()       // a deeper shade of the same over the sidebar
+    var navigation: NSToolbarItemGroup?
     let headerTint = NSView()     // sits behind the toolbar, coloured to match the page
     let selectionCard = NSView()  // slides between profiles in the sidebar
     let findBar = NSView()
@@ -747,6 +749,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         rail.pressed = { [unowned self] event in self.trackProfile(event) }
         rail.pointer = { [unowned self] point in self.pointer(at: point) }
         railScroll.translatesAutoresizingMaskIntoConstraints = false
+        railTint.wantsLayer = true
+        railTint.frame = sidebar.bounds
+        railTint.autoresizingMask = [.width, .height]
+        sidebar.addSubview(railTint)
         sidebar.addSubview(railScroll)
         container.wantsLayer = true
 
@@ -1033,7 +1039,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     badge.layer?.cornerRadius = 7.5
                     badge.layer?.masksToBounds = true
                     let width = max(15, badge.intrinsicContentSize.width + 5)
-                    badge.frame = NSRect(x: (w + 36) / 2 + 7 - width, y: y + 5, width: width, height: 15)
+                    badge.frame = NSRect(x: (w + 36) / 2 + 10 - width, y: y + 4, width: width, height: 15)
                     badge.toolTip = "\(count) unread"
                     rail.addSubview(badge)
                 }
@@ -1121,7 +1127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     badge.layer?.cornerRadius = 7.5
                     badge.layer?.masksToBounds = true
                     let width = max(15, badge.intrinsicContentSize.width + 5)
-                    badge.frame = NSRect(x: (w + 36) / 2 + 7 - width, y: y + 5, width: width, height: 15)
+                    badge.frame = NSRect(x: (w + 36) / 2 + 10 - width, y: y + 4, width: width, height: 15)
                     badge.toolTip = "\(count) unread"
                     rail.addSubview(badge)
                 }
@@ -1373,6 +1379,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         observers[k] = t.observe(\.title) { [weak self] tab, _ in
             DispatchQueue.main.async { self?.titleChanged(tab) }
         }
+        for (suffix, path) in [("/back", \Tab.canGoBack), ("/forward", \Tab.canGoForward)] {
+            observers[k + suffix] = t.observe(path) { [weak self] tab, _ in
+                DispatchQueue.main.async { if tab === self?.currentTab { self?.updateNavigation() } }
+            }
+        }
         observers[k + "/progress"] = t.observe(\.estimatedProgress) { [weak self] tab, _ in
             DispatchQueue.main.async { self?.progressChanged(tab) }
         }
@@ -1418,6 +1429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if covered { showFrame(for: active) } else { dropFrame(animated: false) }
         if findBar.isHidden { window.makeFirstResponder(active) }
         updateTitle()
+        updateNavigation()
         refreshProfileUI()
         updateTint()
         updatePlaceholder()
@@ -1485,6 +1497,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.effectiveAppearance.performAsCurrentDrawingAppearance {
             headerTint.layer?.backgroundColor = (pageColor ?? NSColor.windowBackgroundColor).cgColor
         }
+        railTint.layer?.add(fade, forKey: "tint")
+        railTint.layer?.backgroundColor = pageColor?.blended(withFraction: systemIsDark ? 0.38 : 0.05, of: .black)?.cgColor
     }
 
     func refreshLayerColors() {
@@ -1653,6 +1667,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                                            labels: ["Back", "Forward"], target: self, action: #selector(navigate(_:)))
             group.label = "Back/Forward"
             group.isNavigational = true
+            group.autovalidates = false
+            group.subitems.forEach { $0.autovalidates = false }
+            navigation = group
+            updateNavigation()
             return group
         }
         if identifier == .reload {
@@ -1666,6 +1684,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return reloadItem
         }
         return nil
+    }
+
+    /// Back and Forward are lit only when the page in front has somewhere to go.
+    func updateNavigation() {
+        guard let navigation, navigation.subitems.count == 2, profiles.indices.contains(current) else { return }
+        navigation.subitems[0].isEnabled = currentTab?.canGoBack ?? false
+        navigation.subitems[1].isEnabled = currentTab?.canGoForward ?? false
     }
 
     @objc func navigate(_ sender: NSToolbarItemGroup) {
@@ -2229,7 +2254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     /// Shuts one view down completely, so its page stops running and its memory is freed.
     func close(_ tab: Tab, key k: String) {
-        for suffix in ["", "/progress", "/loading", "/theme", "/under", "/url"] { observers.removeValue(forKey: k + suffix) }
+        for suffix in ["", "/progress", "/loading", "/theme", "/under", "/url", "/back", "/forward"] { observers.removeValue(forKey: k + suffix) }
         tab.stopLoading()
         tab.navigationDelegate = nil
         tab.uiDelegate = nil

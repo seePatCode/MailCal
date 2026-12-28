@@ -40,7 +40,8 @@ let readinessScript = """
     break;
   default: return 'other';
   }
-  if (seen('[role="dialog"]')) home = false;  // a message being written, for one
+  // A question that needs answering, or a message being written: show it, don't picture it.
+  if (seen('[role="dialog"], mat-dialog-container')) return 'ready';
   return ready ? (home ? 'home' : 'ready') : 'wait';
 })()
 """
@@ -218,7 +219,7 @@ extension AppDelegate {
     /// Watches a new page until its list is on screen, then uncovers it.
     func watch(_ tab: Tab, since start: Date = Date()) {
         guard !tab.ready, tab.failure == nil, tabs.values.contains(where: { $0 === tab }) else { return }
-        guard Date().timeIntervalSince(start) < 15 else { return becameReady(tab) }
+        guard Date().timeIntervalSince(start) < 8 else { return becameReady(tab) }
         tab.evaluateJavaScript(readinessScript) { [weak self, weak tab] result, _ in
             guard let self, let tab else { return }
             let state = result as? String ?? "wait"
