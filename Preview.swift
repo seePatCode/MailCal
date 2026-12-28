@@ -24,17 +24,24 @@ final class MessagePreview: WKWebView, WKNavigationDelegate {
       if (location.hostname !== 'mail.google.com') return;
       var css = document.createElement('style');
       css.textContent = `
-        html { background: ButtonFace; color-scheme: light dark; }
-        body { margin: 0; padding: 26px 32px 60px; background: transparent !important; color: CanvasText; }
+        :root { color-scheme: light dark; --back: #f5f5f7; --ink: #1d1d1f; --quiet: #6e6e73; }
+        @media (prefers-color-scheme: dark) { :root { --back: #1e1e20; --ink: #f5f5f7; --quiet: #98989d; } }
+        html { background: var(--back); }
+        body { margin: 0; padding: 30px 32px 60px; background: transparent !important; color: var(--ink); }
         body, td, div, p, a, font { font-family: -apple-system, system-ui, sans-serif; }
         .bodycontainer > table, hr { display: none; }
-        .maincontent { max-width: 860px; margin: 0 auto; }
-        .maincontent > table:not(.message) font[size="+1"] { font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
-        .maincontent > table:not(.message) font[size="-1"] { font-size: 12px; opacity: .55; }
-        table.message { margin-top: 18px; padding: 18px 22px 8px; background: #fff; color: #1d1d1f; color-scheme: light;
-                        border-radius: 12px; box-shadow: 0 0 0 .5px rgba(0,0,0,.14), 0 1px 3px rgba(0,0,0,.08); }
-        table.message > tbody > tr > td > font { font-size: 13px; }
-        table.message .recipient { color: #6e6e73; font-size: 12px; }
+        .maincontent { max-width: 820px; margin: 0 auto; }
+        .maincontent > table:not(.message) { margin: 0 0 20px 22px; }
+        .maincontent > table:not(.message) font[size="+1"] b { font-size: 22px; font-weight: 600; letter-spacing: -.012em; line-height: 1.3; }
+        .maincontent > table:not(.message) font[size="-1"] { font-size: 12px; color: var(--quiet); }
+        table.message { margin-top: 12px; padding: 18px 22px 10px; background: #fff; color: #1d1d1f; color-scheme: light;
+                        border-radius: 12px; box-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.06); }
+        table.message > tbody > tr:first-child font { font-size: 13px; color: #6e6e73; }
+        table.message > tbody > tr:first-child b { font-weight: 600; color: #1d1d1f; }
+        table.message > tbody > tr:first-child td[align=right] font { font-size: 12px; }
+        table.message .recipient { color: #6e6e73; font-size: 12px; line-height: 1.5; }
+        table.message > tbody > tr > td > table > tbody > tr > td { padding: 14px 0 10px; }
+        table.message > tbody > tr > td > table > tbody > tr > td > div > font { font-size: 14px; line-height: 1.5; }
         table.message img { max-width: 100%; }`;
       (document.head || document.documentElement).appendChild(css);
     })()
