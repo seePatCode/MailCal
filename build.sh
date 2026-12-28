@@ -9,7 +9,7 @@ cp Info.plist "$APP/Contents/Info.plist"
 [ -f icon/AppIcon.icns ] && cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Match LSMinimumSystemVersion in Info.plist; newer toolchains otherwise target their own macOS.
 TARGET="$(uname -m)-apple-macos14.0"
-swiftc -O -target "$TARGET" -o "$APP/Contents/MacOS/MailCal" Shared.swift main.swift &
+swiftc -O -target "$TARGET" -o "$APP/Contents/MacOS/MailCal" Shared.swift Frames.swift main.swift &
 # What MailCal turns into while its window is closed. It must not link WebKit.
 swiftc -Osize -target "$TARGET" -o "$APP/Contents/MacOS/MailCalIdle" Shared.swift idle/main.swift
 wait $!

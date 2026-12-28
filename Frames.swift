@@ -1,0 +1,245 @@
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+import WebKit
+
+// What makes opening a view feel immediate: a picture of how it last looked, shown until
+// the real page is usable, and a head start on loading when the pointer rests on its button.
+
+/// Asks a page whether its main list is on screen yet. "other" means it is not showing the
+/// view at all (a sign-in page, say), so nothing should cover it.
+let readinessScript = """
+(function () {
+  function seen(q) {
+    return Array.prototype.some.call(document.querySelectorAll(q), function (e) { return e.offsetHeight > 8 && e.getClientRects().length > 0; });
+  }
+  var home = true, ready;
+  switch (location.hostname) {
+  case 'mail.google.com':
+    if (!/^\\/mail\\//.test(location.pathname)) return 'other';
+    home = /^(#inbox)?$/.test(location.hash);
+    ready = !seen('#loading') && (home ? seen('[role="main"] tr.zA, [role="main"] td.TC') : seen('[role="main"]'));
+    break;
+  case 'calendar.google.com':
+    if (!/^\\/calendar\\//.test(location.pathname)) return 'other';
+    ready = seen('[role="main"] [role="gridcell"], [role="main"] [data-datekey]');
+    break;
+  case 'messages.google.com':
+    if (!/^\\/web\\/conversations/.test(location.pathname)) return document.readyState === 'complete' ? 'other' : 'wait';
+    ready = seen('mws-conversation-list-item');
+    break;
+  case 'www.messenger.com':
+    if (document.querySelector('input[type="password"]')) return 'other';
+    ready = seen('a[href*="/t/"]');
+    break;
+  case 'mail.hostinger.com': case 'calendar.hostinger.com':
+    if (document.querySelector('input[type="password"]')) return 'other';
+    ready = document.readyState === 'complete';
+    break;
+  default: return 'other';
+  }
+  return ready ? (home ? 'home' : 'ready') : 'wait';
+})()
+"""
+
+/// Pictures of views as they last looked. They show whatever was on screen, mail included,
+/// so they are readable only by this user, left out of backups and deleted with the profile.
+final class Frames {
+    let folder: URL
+    static let shelfLife: TimeInterval = 3 * 24 * 3600
+    /// Writes and deletions happen in the order they were asked for.
+    private let disk = DispatchQueue(label: "local.mailcal.frames", qos: .userInitiated)
+
+    init(folder: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MailCal/frames")) {
+        self.folder = folder
+    }
+
+    var on: Bool {
+        get { UserDefaults.standard.object(forKey: "frames") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "frames"); if !newValue { forget() } }
+    }
+
+    private func file(_ key: String, _ dark: Bool) -> URL {
+        folder.appendingPathComponent(key.replacingOccurrences(of: "/", with: "-") + (dark ? "-dark" : "") + ".heic")
+    }
+
+    func save(_ image: CGImage, for key: String, dark: Bool) { disk.async { self.write(image, key, dark) } }
+
+    private func write(_ image: CGImage, _ key: String, _ dark: Bool) {
+        guard on, Frames.worthKeeping(image) else { return }
+        let files = FileManager.default
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var place = folder, values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? place.setResourceValues(values)
+        let data = NSMutableData()
+        guard let out = CGImageDestinationCreateWithData(data, UTType.heic.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard CGImageDestinationFinalize(out) else { return }
+        let target = file(key, dark), draft = folder.appendingPathComponent(UUID().uuidString)
+        // Private from the first byte, then moved into place whole.
+        guard files.createFile(atPath: draft.path, contents: data as Data, attributes: [.posixPermissions: 0o600]) else { return }
+        if rename(draft.path, target.path) != 0 { try? files.removeItem(at: draft) }
+    }
+
+    /// The picture for a view, if it is recent and was taken at exactly this size.
+    func load(_ key: String, dark: Bool, pixels: CGSize) -> CGImage? {
+        let url = file(key, dark)
+        guard on, let made = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return nil }
+        guard Date().timeIntervalSince(made) < Frames.shelfLife else { try? FileManager.default.removeItem(at: url); return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              abs(CGFloat(image.width) - pixels.width) <= 2, abs(CGFloat(image.height) - pixels.height) <= 2 else { return nil }
+        return image
+    }
+
+    /// Deletes the pictures of one view or profile, or all of them.
+    func forget(_ prefix: String = "") {
+        let match = prefix.replacingOccurrences(of: "/", with: "-")
+        disk.sync { for url in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        where match.isEmpty || url.lastPathComponent.hasPrefix(match) { try? FileManager.default.removeItem(at: url) } }
+    }
+
+    /// A view that was hidden or torn down mid-picture comes back as one flat colour.
+    static func worthKeeping(_ image: CGImage) -> Bool {
+        let side = 24
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let small = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                    space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        small.interpolationQuality = .medium
+        small.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let bytes = small.data?.assumingMemoryBound(to: UInt32.self) else { return false }
+        return Set((0..<side * side).map { bytes[$0] }).count > 12
+    }
+}
+
+/// Covers a page with its last picture. It takes clicks so none reach a half-loaded page.
+final class FrameView: NSView {
+    init(_ image: CGImage, frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.contents = image
+        layer?.contentsGravity = .resize
+        autoresizingMask = [.width, .height]
+        setAccessibilityHidden(true)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
+extension AppDelegate {
+    var isDark: Bool { NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+
+    // MARK: Pictures
+
+    /// Puts up the last picture of a view that is not usable yet. True if there was one.
+    @discardableResult
+    func showFrame(for tab: Tab) -> Bool {
+        dropFrame(animated: false)
+        guard !tab.ready, tab.failure == nil, let k = tabs.first(where: { $0.value === tab })?.key else { return false }
+        let scale = window.backingScaleFactor, size = container.bounds.size
+        guard let image = frames.load(k, dark: isDark, pixels: CGSize(width: size.width * scale, height: size.height * scale)) else { return false }
+        let view = FrameView(image, frame: container.bounds)
+        container.addSubview(view, positioned: .below, relativeTo: progressBar)
+        frameView = view
+        return true
+    }
+
+    func dropFrame(animated: Bool) {
+        guard let view = frameView else { return }
+        frameView = nil
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return view.removeFromSuperview() }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            view.animator().alphaValue = 0
+        }, completionHandler: { view.removeFromSuperview() })
+    }
+
+    /// Watches a new page until its list is on screen, then uncovers it.
+    func watch(_ tab: Tab, since start: Date = Date()) {
+        guard !tab.ready, tab.failure == nil, tabs.values.contains(where: { $0 === tab }) else { return }
+        guard Date().timeIntervalSince(start) < 15 else { return becameReady(tab) }
+        tab.evaluateJavaScript(readinessScript) { [weak self, weak tab] result, _ in
+            guard let self, let tab else { return }
+            let state = result as? String ?? "wait"
+            if state == "wait" || tab.url == nil {
+                return DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { self.watch(tab, since: start) }
+            }
+            // Not the view itself, so a picture of the view would be misleading, now or later.
+            if state == "other", let k = self.tabs.first(where: { $0.value === tab })?.key { self.frames.forget(k) }
+            self.becameReady(tab)
+            if state == "home" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak tab] in tab.map { self?.picture($0) } }
+            }
+        }
+    }
+
+    func becameReady(_ tab: Tab) {
+        guard !tab.ready else { return }
+        tab.ready = true
+        reveal(tab)
+        if tab === currentTab { dropFrame(animated: true) }
+    }
+
+    /// Takes a new picture of a view that is on screen and showing its main list.
+    func picture(_ tab: Tab) {
+        guard frames.on, tab.ready, tab.failure == nil, tab === currentTab, findBar.isHidden,
+              window.isVisible, !window.isMiniaturized, let k = tabs.first(where: { $0.value === tab })?.key else { return }
+        let dark = isDark
+        tab.evaluateJavaScript(readinessScript) { [weak self, weak tab] state, _ in
+            guard let self, let tab, state as? String == "home" else { return }
+            let how = WKSnapshotConfiguration()
+            how.afterScreenUpdates = false
+            tab.takeSnapshot(with: how) { image, _ in
+                guard let image = image?.cgImage(forProposedRect: nil, context: nil, hints: nil), self.tabs[k] === tab else { return }
+                self.frames.save(image, for: k, dark: dark)
+            }
+        }
+    }
+
+    // MARK: Head start
+
+    /// The view a sidebar button would open.
+    func target(at point: NSPoint) -> (Int, Service)? {
+        guard let button = rail.subviews.last(where: { $0 is NSButton && $0.frame.contains(point) }) as? NSButton else { return nil }
+        switch button.action {
+        case #selector(pickTab(_:)):
+            guard profiles.indices.contains(button.tag / 4), let s = Service(rawValue: button.tag % 4) else { return nil }
+            return (button.tag / 4, s)
+        case #selector(pickProfileButton(_:)):
+            return profiles.indices.contains(button.tag) ? (button.tag, service.standalone ? .mail : service) : nil
+        default: return nil
+        }
+    }
+
+    /// The pointer moved over the sidebar, or left it (nil). Resting on a button for a moment
+    /// starts loading its view.
+    func pointer(at point: NSPoint?) {
+        let aim = point.flatMap(target).map { key(profiles[$0.0], $0.1) }
+        guard aim != aimedAt else { return }
+        aimedAt = aim
+        guard let aim, let point, let (i, s) = target(at: point) else { return }
+        let id = profiles[i].id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self, self.aimedAt == aim, let p = self.profiles.first(where: { $0.id == id }) else { return }
+            self.headStart(p, s)
+        }
+    }
+
+    /// Loads a view that will probably be opened. It is thrown away if it isn't, soon after.
+    func headStart(_ p: Profile, _ s: Service) {
+        let k = key(p, s)
+        guard tabs[k] == nil, early.isEmpty, !shortOfMemory, opened.contains(p.id.uuidString) else { return }
+        let seen = feedSeen[p.id]
+        early.insert(k)
+        let view = tab(p, s)
+        DispatchQueue.main.asyncAfter(deadline: .now() + headStartLimit) { [weak self, weak view] in
+            guard let self, self.early.remove(k) != nil, let view, self.tabs[k] === view else { return }
+            self.close(view, key: k)
+            if s == .mail { self.feedSeen[p.id] = self.feedSeen[p.id] ?? seen }
+        }
+    }
+}

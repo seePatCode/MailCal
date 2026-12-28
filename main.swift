@@ -67,6 +67,7 @@ final class Tab: WKWebView {
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
     var loadedAt = Date()  // when this page was last loaded or reloaded
+    var ready = false  // its main list has been on screen
     var stale = false  // its count rose out of sight, so what it shows may be out of date
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
@@ -428,6 +429,15 @@ final class FlippedView: NSView {
     override func mouseDown(with event: NSEvent) {
         if let pressed { pressed(event) } else { super.mouseDown(with: event) }
     }
+    /// Follows the pointer over this view; nil once it leaves.
+    var pointer: ((NSPoint?) -> Void)?
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect], owner: self))
+    }
+    override func mouseMoved(with event: NSEvent) { pointer?(convert(event.locationInWindow, from: nil)) }
+    override func mouseExited(with event: NSEvent) { pointer?(nil) }
 }
 
 /// A profile's picture in the sidebar. The sidebar follows its presses itself, so it can
@@ -534,6 +544,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var pendingMailto: URL?
     var pendingNotification: String?
     var memory = MemoryMode.saved
+    var frames = Frames()
+    var frameView: FrameView?                 // the last picture of a view, over it while it loads
+    var aimedAt: String?                      // the view whose sidebar button the pointer is on
+    var early: Set<String> = []               // views loading only because the pointer rested there
+    let headStartLimit: TimeInterval = 8
+    var shortOfMemory = false                 // macOS has asked for memory back lately
     let idleGrace: TimeInterval = 30          // how long a closed window waits before MailCal shrinks
     var answered: ((String) -> Void)?         // set when this process exists only to run one check
     var countOnly: WKContentRuleList?         // leaves out pictures and fonts when only a count is wanted
@@ -572,7 +588,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
             [weak self] _ in
-            guard let self, self.memory.small else { return }
+            guard let self else { return }
+            if let tab = self.currentTab { self.picture(tab) }
+            guard self.memory.small else { return }
             self.hiddenSince = Date()
             // The idle program announces mail too, so ask before it needs to.
             if self.backgroundCheck { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in } }
@@ -612,7 +630,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                                             userInfo: nil, repeats: true)
         housekeeping?.tolerance = 5
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        source.setEventHandler { [weak self] in self?.trimViews(underPressure: true) }
+        source.setEventHandler { [weak self] in
+            self?.shortOfMemory = true
+            self?.trimViews(underPressure: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { self?.shortOfMemory = false }
+        }
         pressure = source
         source.resume()
         buildMenu()
@@ -713,6 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         railScroll.documentView = rail
         rail.menuAt = { [unowned self] point in self.profileMenu(at: point) }
         rail.pressed = { [unowned self] event in self.trackProfile(event) }
+        rail.pointer = { [unowned self] point in self.pointer(at: point) }
         railScroll.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(railScroll)
         container.wantsLayer = true
@@ -856,6 +879,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         memoryItem.submenu = modes
         app.addItem(memoryItem)
+        let pictures = item("Show Last View While Loading", #selector(togglePictures(_:)))
+        pictures.state = frames.on ? .on : .off
+        app.addItem(pictures)
         app.addItem(.separator())
         app.addItem(item("Hide MailCal", #selector(NSApplication.hide(_:)), "h", mine: false))
         app.addItem(item("Quit MailCal", #selector(NSApplication.terminate(_:)), "q", mine: false))
@@ -1008,6 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     let on = selected && s == service
                     let button = HoverButton(image: image, target: self, action: #selector(pickTab(_:)))
                     button.tag = i * 4 + s.rawValue
+                    button.sendAction(on: .leftMouseDown)  // switch on the press, not the release
                     button.isBordered = false
                     button.isOn = on
                     button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
@@ -1045,6 +1072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     let bubble = NSButton(image: image, target: self, action: #selector(pickTab(_:)))
                     bubble.imageScaling = .scaleProportionallyUpOrDown
                     bubble.tag = i * 4 + chat.rawValue
+                    bubble.sendAction(on: .leftMouseDown)
                     bubble.isBordered = false
                     bubble.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
                     bubble.contentTintColor = .white
@@ -1340,6 +1368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             signedOut.remove(p.id)
         }
         tabs[k] = t
+        if answered == nil { watch(t) }
         if s == .mail { signedOut.remove(p.id) }
         t.load(URLRequest(url: p.kind.home(s)))
         return t
@@ -1348,7 +1377,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func show() {
         let p = profiles[current]
         if service.standalone, !p.chats.contains(service) { service = .mail }
+        if let last = lastShown, last !== tabs[key(p, service)] { picture(last) }  // as it is being left
         let active = tab(p, service)
+        early.remove(key(p, service))
         bursting.remove(key(p, service))  // a view you open is yours, not a check's
         for t in tabs.values { t.isHidden = t !== active }
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
@@ -1363,6 +1394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         lastShown = active
+        showFrame(for: active)
         if findBar.isHidden { window.makeFirstResponder(active) }
         updateTitle()
         refreshProfileUI()
@@ -1446,7 +1478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func updatePlaceholder() {
-        guard let tab = currentTab, !tab.revealed else {
+        guard let tab = currentTab, !tab.revealed, frameView == nil || tab.failure != nil else {
             loadingMark.stop()
             placeholder.isHidden = true
             return
@@ -1476,7 +1508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     /// A thin accent-coloured bar along the top of the page while it loads.
     func updateProgress() {
-        guard let tab = currentTab, tab.revealed else {
+        guard let tab = currentTab, tab.revealed || frameView != nil else {
             progressBar.isHidden = true
             return
         }
@@ -1507,6 +1539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func retry() {
         guard let tab = currentTab else { return }
         tab.failure = nil
+        watch(tab)
         if tab.url == nil, let p = profiles.first(where: { $0.id == tab.profileID }) {
             tab.load(URLRequest(url: p.kind.home(tab.service)))
         } else {
@@ -1550,6 +1583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tab.failure = e.localizedDescription
         tab.alphaValue = 0
         if tab === currentTab {
+            dropFrame(animated: false)
             updatePlaceholder()
             updateProgress()
             updateTint()
@@ -2087,6 +2121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func setZoom(_ value: CGFloat) {
         zoom = min(max(value, 0.5), 2.5)
         for t in tabs.values { t.pageZoom = zoom }
+        frames.forget()  // they show the old size
         saveState()
     }
 
@@ -2162,6 +2197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// or pointed at a different mail service.
     func forgetAccount(_ p: Profile) {
         dropTabs(p)
+        frames.forget(p.id.uuidString)
         avatars[p.id] = nil
         avatarURLs[p.id.uuidString] = nil
         UserDefaults.standard.set(avatarURLs, forKey: "avatarURLs")
@@ -2421,6 +2457,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         UserDefaults.standard.set(mode.rawValue, forKey: "memory")
         sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
         housekeep()
+    }
+
+    /// Off also deletes the pictures already kept.
+    @objc func togglePictures(_ sender: NSMenuItem) {
+        frames.on.toggle()
+        sender.state = frames.on ? .on : .off
     }
 
     @objc func toggleSound(_ sender: NSMenuItem) {

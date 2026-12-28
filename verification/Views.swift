@@ -226,6 +226,92 @@ loading.updatePlaceholder()
 expect(loading.placeholder.isHidden, "warm switch flashed a loader")
 print("PASS loading transitions")
 
+// The last picture of a view stands in for it until its list is on screen.
+let shelf = FileManager.default.temporaryDirectory.appendingPathComponent("mailcal-frames-" + UUID().uuidString)
+let framed = AppDelegate()
+framed.frames = Frames(folder: shelf)
+framed.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [], backing: .buffered, defer: true)
+framed.container.frame = NSRect(x: 0, y: 0, width: 200, height: 100)
+framed.container.wantsLayer = true
+framed.container.addSubview(framed.progressBar)
+framed.sidebarPending = true
+framed.profiles = [Profile(id: UUID(), name: "One"), Profile(id: UUID(), name: "Two")]
+func canvas(_ width: Int, _ height: Int, flat: Bool) -> CGImage {
+    let c = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    for i in 0..<20 where !flat || i == 0 {
+        c.setFillColor(red: flat ? 1 : CGFloat(i) / 20, green: 0.5, blue: 0.2, alpha: 1)
+        c.fill(CGRect(x: flat ? 0 : i * width / 20, y: 0, width: flat ? width : width / 20, height: height))
+    }
+    return c.makeImage()!
+}
+func shelved() -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: shelf.path)) ?? []).sorted() }
+let one = framed.key(framed.profiles[0], .mail), two = framed.key(framed.profiles[1], .mail)
+let wide = Int(200 * framed.window.backingScaleFactor), tall = Int(100 * framed.window.backingScaleFactor)
+let dim = framed.isDark
+framed.frames.save(canvas(wide, tall, flat: true), for: one, dark: dim)
+framed.frames.forget("nothing")  // waits for the write
+expect(shelved().isEmpty, "a blank picture was kept")
+framed.frames.save(canvas(wide, tall, flat: false), for: one, dark: dim)
+framed.frames.save(canvas(wide + 40, tall, flat: false), for: two, dark: dim)
+framed.frames.forget("nothing")
+expect(shelved().count == 2, "pictures not saved")
+let kept = shelf.appendingPathComponent(shelved()[0]).path
+expect((try! FileManager.default.attributesOfItem(atPath: kept)[.posixPermissions] as! NSNumber).intValue == 0o600, "picture readable by others")
+func framedView(_ index: Int) -> Tab {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let view = Tab(frame: framed.container.bounds, configuration: config)
+    view.profileID = framed.profiles[index].id
+    framed.container.addSubview(view)
+    framed.tabs[framed.key(framed.profiles[index], .mail)] = view
+    return view
+}
+let first = framedView(0), second = framedView(1)
+expect(framed.showFrame(for: first), "picture not shown")
+framed.updatePlaceholder()
+expect(framed.placeholder.isHidden && !markIsMoving(), "loader shown over the picture")
+framed.reveal(first)
+expect(framed.frameView != nil, "uncovered before the list was ready")
+framed.becameReady(first)
+expect(framed.frameView == nil && first.ready, "picture left over a ready page")
+expect(!framed.showFrame(for: first), "a ready page was covered")
+expect(!framed.showFrame(for: second), "a picture of another size was stretched")
+framed.current = 1
+second.loadHTMLString("<!doctype html><body>Sign in", baseURL: URL(string: "https://accounts.google.com/"))
+framed.watch(second)
+let waited = Date().addingTimeInterval(10)
+while !second.ready, Date() < waited { spin(0.05) }
+expect(second.ready && shelved().count == 1, "a sign-in page kept its old picture")
+framed.current = 0
+let slow = framedView(0)
+framed.showFrame(for: slow)
+framed.loadFailed(slow, URLError(.notConnectedToInternet))
+expect(framed.frameView == nil && !framed.placeholder.isHidden, "a picture hid the failure")
+framed.frames.forget(framed.profiles[0].id.uuidString)
+expect(shelved().isEmpty, "picture outlived its profile")
+try? FileManager.default.removeItem(at: shelf)
+
+// Resting the pointer on a button loads that view once; it is dropped if never opened.
+framed.store = { _ in .nonPersistent() }
+for (k, t) in framed.tabs { framed.close(t, key: k) }
+let eager = framed.profiles[1]
+framed.headStart(eager, .calendar)
+expect(framed.tabs.isEmpty, "loaded a profile that was never opened")
+framed.opened.insert(eager.id.uuidString)
+framed.shortOfMemory = true
+framed.headStart(eager, .calendar)
+expect(framed.tabs.isEmpty, "loaded ahead while memory was short")
+framed.shortOfMemory = false
+framed.headStart(eager, .calendar)
+framed.headStart(eager, .mail)
+framed.tabs.values.forEach { $0.stopLoading() }
+expect(framed.tabs.count == 1, "more than one view loading ahead")
+let hovered = Date().addingTimeInterval(framed.headStartLimit + 1)
+while Date() < hovered { spin(0.2) }
+expect(framed.tabs.isEmpty && framed.early.isEmpty, "a view nobody opened was kept")
+print("PASS pictures and head start")
+
 // Low-memory modes. Everything below is synthetic: no account, cookie or network is used.
 let lean = AppDelegate()
 lean.memory = .low
