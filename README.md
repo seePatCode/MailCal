@@ -140,10 +140,10 @@ altogether. Only profiles you have opened yourself are ever checked.
 - **Use one Google account per profile.** Background checking asks about the first
   signed-in Google account in a profile, so adding a second account inside one profile
   gives the wrong unread count. Make a separate profile instead.
-- **With shrinking on, MailCal reads its own cookie file.** To ask for the unread feed without
-  starting WebKit, it reads the cookies WebKit saved for that profile and sends them only to
-  `https://mail.google.com`, refusing redirects. They are not copied anywhere. Otherwise
-  WebKit sends them itself.
+- **MailCal reads its own cookie file.** To ask for the unread feed without starting WebKit,
+  it reads the cookies WebKit saved for that profile and sends them only to
+  `https://mail.google.com`, refusing redirects. They are not copied anywhere. Turning off
+  background checking stops this.
 - **Notification permission is for the whole app**, not per profile.
 - **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
   view is lost.

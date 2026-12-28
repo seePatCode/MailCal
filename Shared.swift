@@ -4,9 +4,10 @@ import Foundation
 // Used by both programs in the bundle: MailCal (the window, with WebKit) and MailCalIdle
 // (what runs while the window is closed). Nothing here may import AppKit or WebKit.
 
-/// What happens to pages that aren't on screen. The raw values are saved, so they stay put.
+/// What happens to pages that aren't on screen. The raw values are saved, so they stay put;
+/// 2 once meant a mode that is gone, and falls back to the default.
 enum MemoryMode: Int, CaseIterable {
-    case ready = 3, standard = 0, low = 1, none = 2
+    case ready = 3, standard = 0, low = 1, none = 4
 
     var label: String {
         switch self {

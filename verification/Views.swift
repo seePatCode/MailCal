@@ -314,6 +314,31 @@ expect(framed.tabs.count == 1, "more than one view loading ahead")
 let hovered = Date().addingTimeInterval(framed.headStartLimit + 1)
 while Date() < hovered { spin(0.2) }
 expect(framed.tabs.isEmpty && framed.early.isEmpty, "a view nobody opened was kept")
+// A count read while loading ahead is held back, so nothing is missed or invented.
+let chatKey = framed.key(eager, .messenger)
+framed.textCounts[chatKey] = 2
+framed.early.insert(chatKey)
+let peek = framedView(1)
+peek.service = .messenger
+framed.setCount(0, for: peek)
+expect(framed.textCounts[chatKey] == 2, "a half-loaded chat changed the badge")
+framed.early.removeAll()
+for (k, t) in framed.tabs { framed.close(t, key: k) }
+
+// A failed load out of sight is dropped; one in front recovers if it is sent elsewhere.
+framed.current = 0
+let hiddenFailure = framedView(1), frontFailure = framedView(0)
+framed.loadFailed(hiddenFailure, URLError(.notConnectedToInternet))
+expect(framed.tabs[framed.key(eager, .mail)] == nil, "a failed background view silenced its profile")
+framed.loadFailed(frontFailure, URLError(.notConnectedToInternet))
+expect(frontFailure.failure != nil && framed.tabs.count == 1, "failure in front")
+frontFailure.loadHTMLString("<!doctype html><body>Hello", baseURL: URL(string: "https://example.test/"))
+framed.reveal(frontFailure)
+let recovering = Date().addingTimeInterval(10)
+while !frontFailure.ready, Date() < recovering { spin(0.05) }
+expect(frontFailure.ready, "a recovered view would be covered for good")
+expect(MemoryMode(rawValue: 2) == nil, "a retired setting must fall back to the default")
+
 print("PASS pictures and head start")
 
 // Low-memory modes. Everything below is synthetic: no account, cookie or network is used.

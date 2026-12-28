@@ -99,19 +99,20 @@ extension AppDelegate {
         current = i
         service = .mail
         early.remove(k)
-        if let open = tabs[k], open.ready, open.url?.host == Provider.google.host(.mail) {
+        if let open = tabs[k], open.revealed, open.url?.host == Provider.google.host(.mail) {
             open.evaluateJavaScript("location.hash = '#all/\(number)'")
-            return show()
+            return show(covered: false)
         }
-        if let open = tabs[k] { close(open, key: k) }  // still loading, so nothing is lost
+        if let open = tabs[k] {
+            guard !open.revealed else { return show() }  // on a sign-in page
+            close(open, key: k)  // nothing has been shown yet, so nothing is lost
+        }
         _ = tab(p, .mail, at: URL(string: "https://mail.google.com/mail/u/0/#all/\(number)")!)
-        show()
+        show(covered: false)
         preview(p, number)
     }
 
     func preview(_ p: Profile, _ number: String) {
-        dropFrame(animated: false)
-        dropPreview()
         guard let under = tabs[key(p, .mail)] else { return }
         let view = MessagePreview(number, store: store(p.id), frame: container.bounds)
         view.pageZoom = zoom

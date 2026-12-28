@@ -573,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         UNUserNotificationCenter.current().delegate = self
         loadState()
         restoreHandoff()
+        if memory == .none, backgroundCheck, checkAgent.status != .enabled { try? checkAgent.register() }
         buildWindow()
         applyAppearance()
         appearanceObserver = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -653,6 +654,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             openNotification(id)
         }
         housekeep()
+    }
+
+    /// However MailCal quits, the checks macOS runs afterwards start from the current state.
+    func applicationWillTerminate(_ note: Notification) {
+        if memory == .none, answered == nil { handoff().save() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -1377,12 +1383,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return t
     }
 
-    func show() {
+    /// `covered` puts the view's last picture over it while it loads. Not for a page opened at
+    /// a particular place, which the picture wouldn't match.
+    func show(covered: Bool = true) {
         let p = profiles[current]
         if service.standalone, !p.chats.contains(service) { service = .mail }
-        if let last = lastShown, last !== tabs[key(p, service)] { picture(last) }  // as it is being left
+        if let last = lastShown, last !== tabs[key(p, service)] { picture(last, leaving: true) }
         let active = tab(p, service)
-        early.remove(key(p, service))
+        if early.remove(key(p, service)) != nil, let n = burstSeen.removeValue(forKey: key(p, service)) { setCount(n, for: active) }
         bursting.remove(key(p, service))  // a view you open is yours, not a check's
         for t in tabs.values { t.isHidden = t !== active }
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
@@ -1398,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         lastShown = active
         dropPreview()
-        showFrame(for: active)
+        if covered { showFrame(for: active) } else { dropFrame(animated: false) }
         if findBar.isHidden { window.makeFirstResponder(active) }
         updateTitle()
         refreshProfileUI()
@@ -1424,7 +1432,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func reveal(_ tab: Tab) {
         guard !tab.revealed else { return }
         tab.revealed = true
-        tab.failure = nil
+        if tab.failure != nil {  // it failed once and has since been sent somewhere that works
+            tab.failure = nil
+            watch(tab)
+        }
         if tab === currentTab, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.16
@@ -1569,6 +1580,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let tab = webView as? Tab {
             tab.loadedAt = Date()
             reveal(tab)
+            // Signed out: what was kept for quick opening is no longer theirs to see.
+            if tab.url?.host == "accounts.google.com" {
+                frames.forget("\(tab.profileID.uuidString)/\(tab.service.rawValue)")
+                if tab.service == .mail { UnreadList.set([], for: tab.profileID.uuidString) }
+            }
         }
         if let feed = webView as? FeedView { readFeed(feed) }
     }
@@ -1584,6 +1600,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // page is already on screen it simply stays; only a blank view gets the message.
         guard let tab = webView as? Tab, e.domain == NSURLErrorDomain, e.code != NSURLErrorCancelled,
               !tab.revealed else { return }
+        // Nobody is looking at it, and left open it would stop this profile's own checks.
+        if tab !== currentTab, let k = tabs.first(where: { $0.value === tab })?.key, !bursting.contains(k) {
+            early.remove(k)
+            return close(tab, key: k)
+        }
         tab.failure = e.localizedDescription
         tab.alphaValue = 0
         if tab === currentTab {
@@ -1896,7 +1917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func setCount(_ n: Int, for tab: Tab) {
         let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
         let n = max(0, min(n, maxUnread))
-        if bursting.contains(k) { burstSeen[k] = n; return }
+        if bursting.contains(k) || early.contains(k) { burstSeen[k] = n; return }
         let before = tab.service == .mail ? unreadCounts[tab.profileID] : textCounts[k]
         if tab.service == .mail { unreadCounts[tab.profileID] = n } else { textCounts[k] = n }
         refreshUnread()
@@ -1949,10 +1970,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
               !signedOut.contains(p.id), !feedUnsupported.contains(p.id) else { return }
         // An open page keeps its own count. Only the Dock menu's list is brought up to date.
         guard !pageReportsMail(p) else {
-            if memory.small, answered == nil {
+            if answered == nil {
                 fetchGmailFeed(p.id, whole: wholeInboxFeed.contains(p.id.uuidString)) { status, xml in
-                    guard status == 200, let feed = parseFeed(xml) else { return }
-                    DispatchQueue.main.async { if self.opened.contains(p.id.uuidString) { UnreadList.set(feed.entries, for: p.id.uuidString) } }
+                    let entries = status == 200 ? parseFeed(xml)?.entries : (300..<400).contains(status) || status == 401 ? [] : nil
+                    DispatchQueue.main.async {
+                        guard let entries, self.backgroundCheck,
+                              self.profiles.contains(where: { $0.id == p.id && $0.kind == .google }) else { return }
+                        UnreadList.set(entries, for: p.id.uuidString)
+                    }
                 }
             }
             return
@@ -2151,7 +2176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             feedRetries.removeAll()
             for view in Array(feedViews.values) { endFeed(view) }
             for k in bursting { if let t = tabs[k] { close(t, key: k) } }
+            for p in profiles { UnreadList.set([], for: p.id.uuidString) }  // nothing would keep it current
         }
+        if memory == .none { if backgroundCheck { try? checkAgent.register() } else { try? checkAgent.unregister() } }
         refreshProfileUI()
         housekeep()
     }
@@ -2382,7 +2409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         // Hostinger has no address that starts a message, so its mail is just brought forward.
-        show()
+        show(covered: p.kind != .google)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -2476,7 +2503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard let mode = MemoryMode(rawValue: sender.tag), mode != memory else { return }
         do {
             // Only the last choice needs macOS to start anything, so only it is registered.
-            if mode == .none { try checkAgent.register() } else if memory == .none { try checkAgent.unregister() }
+            if mode == .none, backgroundCheck { try checkAgent.register() } else if memory == .none { try checkAgent.unregister() }
         } catch {
             guard mode != .none else {
                 let alert = NSAlert()
@@ -2601,7 +2628,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             current = profiles.firstIndex { $0.id == p.id } ?? current
             service = target
             self.tab(p, target).load(URLRequest(url: url))
-            show()
+            show(covered: false)
         } else {
             tab.load(URLRequest(url: url))
         }

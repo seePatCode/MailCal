@@ -40,6 +40,7 @@ let readinessScript = """
     break;
   default: return 'other';
   }
+  if (seen('[role="dialog"]')) home = false;  // a message being written, for one
   return ready ? (home ? 'home' : 'ready') : 'wait';
 })()
 """
@@ -191,16 +192,17 @@ extension AppDelegate {
     }
 
     /// Takes a new picture of a view that is on screen and showing its main list.
-    func picture(_ tab: Tab) {
-        guard frames.on, tab.ready, tab.failure == nil, tab === currentTab, findBar.isHidden,
+    func picture(_ tab: Tab, leaving: Bool = false) {
+        guard frames.on, tab.ready, tab.failure == nil, tab === currentTab || leaving, findBar.isHidden,
               window.isVisible, !window.isMiniaturized, let k = tabs.first(where: { $0.value === tab })?.key else { return }
         let dark = isDark
-        tab.evaluateJavaScript(readinessScript) { [weak self, weak tab] state, _ in
-            guard let self, let tab, state as? String == "home" else { return }
-            let how = WKSnapshotConfiguration()
-            how.afterScreenUpdates = false
-            tab.takeSnapshot(with: how) { image, _ in
-                guard let image = image?.cgImage(forProposedRect: nil, context: nil, hints: nil), self.tabs[k] === tab else { return }
+        // Taken first, as the view may be about to be hidden, and kept only if it is worth it.
+        let how = WKSnapshotConfiguration()
+        how.afterScreenUpdates = false
+        tab.takeSnapshot(with: how) { [weak self, weak tab] image, _ in
+            guard let tab, let image = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            tab.evaluateJavaScript(readinessScript) { state, _ in
+                guard let self, state as? String == "home", self.tabs[k] === tab else { return }
                 self.frames.save(image, for: k, dark: dark)
             }
         }
@@ -244,6 +246,7 @@ extension AppDelegate {
         let view = tab(p, s)
         DispatchQueue.main.asyncAfter(deadline: .now() + headStartLimit) { [weak self, weak view] in
             guard let self, self.early.remove(k) != nil, let view, self.tabs[k] === view else { return }
+            self.burstSeen[k] = nil
             self.close(view, key: k)
             if s == .mail { self.feedSeen[p.id] = self.feedSeen[p.id] ?? seen }
         }
