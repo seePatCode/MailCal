@@ -67,6 +67,10 @@ final class Tab: WKWebView {
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
     var loadedAt = Date()  // when this page was last loaded or reloaded
+    /// The browser name that gets this tab Google's light mobile Gmail, fixed when the tab
+    /// is made. That page reports no counts or notifications. Nil for every other page.
+    var agent: String?
+    var mobile: Bool { agent != nil }
     var stale = false  // its count rose out of sight, so what it shows may be out of date
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
@@ -231,6 +235,15 @@ let pageScript = """
         return;
       }
     }, 1000);
+  }
+
+  // Mobile Gmail advertises its phone app above the inbox; there is no such app here.
+  if (host === 'mail.google.com' && window.top === window && /iPad|iPhone/.test(navigator.userAgent)) {
+    var glances = 0, advert = setInterval(function () {
+      var bar = document.getElementById('speedbump');
+      if (bar && /on the app/.test(bar.textContent || '')) { bar.style.display = 'none'; clearInterval(advert); }
+      if (++glances > 60) clearInterval(advert);
+    }, 500);
   }
 
   // Web notifications don't exist in an embedded web view; forward them to the app.
@@ -403,41 +416,6 @@ let pageScript = """
 })();
 """
 
-/// Refuses every redirect, so a request that carries a profile's cookies can never be
-/// bounced to a different address than the one it was checked against.
-final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
-/// The one session the app itself makes requests with (account photos). It keeps no
-/// cookies or cache of its own.
-let quietSession: URLSession = {
-    let config = URLSessionConfiguration.ephemeral
-    config.httpCookieStorage = nil
-    config.httpShouldSetCookies = false
-    config.urlCache = nil
-    return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
-}()
-
-/// The cookies a browser would send to `url`: matching host, path and expiry.
-func cookies(_ all: [HTTPCookie], for url: URL) -> [HTTPCookie] {
-    guard url.scheme == "https", let host = url.host?.lowercased() else { return [] }
-    let path = url.path.isEmpty ? "/" : url.path
-    return all.filter { cookie in
-        let domain = cookie.domain.lowercased()
-        let hostMatches = domain.hasPrefix(".")
-            ? (host == String(domain.dropFirst()) || host.hasSuffix(domain))
-            : host == domain  // a host-only cookie goes to exactly that host
-        let cookiePath = cookie.path.isEmpty ? "/" : cookie.path
-        let pathMatches = path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/")
-        let alive = cookie.expiresDate.map { $0 > Date() } ?? true
-        return hostMatches && pathMatches && alive
-    }
-}
-
 /// A download's suggested name, made safe to show and save: no folders, no leading
 /// dots, and none of the invisible characters that can disguise a file's real extension.
 func safeFilename(_ suggested: String) -> String {
@@ -449,17 +427,6 @@ func safeFilename(_ suggested: String) -> String {
     var name = String(scalars).trimmingCharacters(in: .whitespaces)
     while name.hasPrefix(".") { name.removeFirst() }
     return name.isEmpty ? "download" : name
-}
-
-/// The text inside the first `<tag>…</tag>` in a piece of XML, with entities decoded.
-func xmlText(_ tag: String, in xml: String) -> String? {
-    guard let open = xml.range(of: "<\(tag)>"),
-          let close = xml.range(of: "</\(tag)>", range: open.upperBound..<xml.endIndex) else { return nil }
-    var text = String(xml[open.upperBound..<close.lowerBound])
-    for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&amp;", "&")] {
-        text = text.replacingOccurrences(of: entity, with: character)
-    }
-    return text
 }
 
 final class FlippedView: NSView {
@@ -499,17 +466,6 @@ let avatarFolder: URL = {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
 }()
-
-// Each account backs off independently. Healthy feeds still run on every tick.
-struct FeedRetry {
-    private(set) var delay: TimeInterval = 60
-    private(set) var due = Date.distantPast
-
-    mutating func failed(at now: Date) {
-        delay = min(delay * 2, 900)
-        due = now.addingTimeInterval(delay)
-    }
-}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
                          WKScriptMessageHandler, UNUserNotificationCenterDelegate, NSSearchFieldDelegate,
@@ -552,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var signedOut: Set<UUID> = []             // profiles the feed found signed out; left alone until opened
     var opened: Set<String> = []              // profiles you have opened at least once (saved)
     var feedViews: [UUID: FeedView] = [:]     // feed checks in flight
+    var feedsAsked: Set<UUID> = []            // the same, asked without WebKit
     let idleLimit: TimeInterval = 15 * 60     // a view unseen for this long is closed
     /// Pages with no cheap feed (chats, Hostinger mail) are not kept loaded. Each is
     /// opened out of sight for a short burst every few minutes to read its count.
@@ -587,6 +544,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var observers: [String: NSKeyValueObservation] = [:]
     var notificationFrames: [String: WKFrameInfo] = [:]
     var pendingMailto: URL?
+    var pendingNotification: String?
+    var memory = MemoryMode.saved
+    let idleGrace: TimeInterval = 30          // how long a closed window waits before MailCal shrinks
+    var answered: ((String) -> Void)?         // set when this process exists only to run one check
+    var countOnly: WKContentRuleList?         // leaves out pictures and fonts when only a count is wanted
 
     var backgroundCheck: Bool {
         get { UserDefaults.standard.object(forKey: "background") as? Bool ?? true }
@@ -604,6 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationDidFinishLaunching(_ note: Notification) {
         UNUserNotificationCenter.current().delegate = self
         loadState()
+        restoreHandoff()
         buildWindow()
         applyAppearance()
         appearanceObserver = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -618,6 +581,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             self?.hiddenSince = nil
             if let self, self.currentTab == nil { self.show() }
             if let self, let tab = self.currentTab { self.refreshIfStale(tab) }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) {
+            [weak self] _ in
+            guard let self, self.memory.small else { return }
+            self.hiddenSince = Date()
+            // The idle program announces mail too, so ask before it needs to.
+            if self.backgroundCheck { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in } }
+            // Close what can be closed, then give the page checks a moment to answer.
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.idleGrace + 1) { self.trimViews() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.idleGrace + 4) { self.shrinkIfIdle() }
         }
         // Messenger's connection doesn't survive sleep, and the page doesn't always notice.
         // Once the network is likely back, mark its open views out of date: one out of
@@ -656,11 +629,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         source.resume()
         buildMenu()
         refreshProfileUI()
+        refreshUnread()  // the Dock badge, when counts were handed over
         show()
         NSApp.activate(ignoringOtherApps: true)
         if let url = pendingMailto {
             pendingMailto = nil
             compose(url)
+        }
+        if let id = pendingNotification {
+            pendingNotification = nil
+            openNotification(id)
         }
         housekeep()
     }
@@ -881,6 +859,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let sound = item("Play Notification Sound", #selector(toggleSound(_:)))
         sound.state = notificationSound ? .on : .off
         app.addItem(sound)
+        let memoryItem = NSMenuItem(title: "Memory Use", action: nil, keyEquivalent: "")
+        let modes = NSMenu()
+        for mode in MemoryMode.allCases {
+            let entry = item(mode.label, #selector(setMemory(_:)), tag: mode.rawValue)
+            entry.state = mode == memory ? .on : .off
+            modes.addItem(entry)
+        }
+        memoryItem.submenu = modes
+        app.addItem(memoryItem)
         app.addItem(.separator())
         app.addItem(item("Hide MailCal", #selector(NSApplication.hide(_:)), "h", mine: false))
         app.addItem(item("Quit MailCal", #selector(NSApplication.terminate(_:)), "q", mine: false))
@@ -1318,12 +1305,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     var currentTab: Tab? { tabs[key(profiles[current], service)] }
 
-    func tab(_ p: Profile, _ s: Service) -> Tab {
+    /// Most of a light page's memory is the pixels it is drawn into, so phone Gmail is a
+    /// phone-width column in the middle of the window rather than stretched across it.
+    func place(_ t: Tab) {
+        let all = container.bounds
+        let width = t.mobile && t.agent == MemoryMode.lowest.gmailAgent ? min(480, all.width) : all.width
+        t.frame = NSRect(x: ((all.width - width) / 2).rounded(), y: 0, width: width, height: all.height)
+        t.autoresizingMask = width < all.width ? [.height, .minXMargin, .maxXMargin] : [.width, .height]
+    }
+
+    /// `full` asks for desktop Gmail whatever the memory mode.
+    func tab(_ p: Profile, _ s: Service, full: Bool = false) -> Tab {
         let k = key(p, s)
         if let existing = tabs[k] { return existing }
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
         cfg.applicationNameForUserAgent = "Version/18.5 Safari/605.1.15"
+        // Lockdown Mode turns off JavaScript compilation, a third or more of a Google page's
+        // memory. It also turns off web fonts, so Calendar's icons show as words: only
+        // Lowest accepts that. Messages and Messenger do not start under it at all.
+        // It is only ever turned on here, never off, so the system's own setting stands.
+        if p.kind == .google, s == .mail && memory.small || s == .calendar && memory == .lowest {
+            cfg.defaultWebpagePreferences.isLockdownModeEnabled = true
+        }
+        if let countOnly { cfg.userContentController.add(countOnly) }
         cfg.userContentController.addUserScript(
             WKUserScript(source: pageScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController.add(self, name: "mailcal")
@@ -1331,8 +1336,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         t.profileID = p.id
         t.service = s
         t.provider = p.kind
+        t.agent = !full && s == .mail && p.kind == .google ? memory.gmailAgent : nil
+        if t.mobile { t.customUserAgent = t.agent }
+        place(t)
         t.pageZoom = zoom
-        t.autoresizingMask = [.width, .height]
         t.navigationDelegate = self
         t.uiDelegate = self
         t.allowsBackForwardNavigationGestures = true
@@ -1358,12 +1365,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             DispatchQueue.main.async { self?.progressChanged(tab) }
         }
         revealEventually(t)
-        if s == .mail {
+        if s == .mail, !t.mobile {
             feedSeen[p.id] = nil  // the page announces its own mail while it's open
             feedRetries[p.id] = nil
             signedOut.remove(p.id)
         }
         tabs[k] = t
+        if s == .mail { signedOut.remove(p.id) }
         t.load(URLRequest(url: p.kind.home(s)))
         return t
     }
@@ -1377,7 +1385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         lastShown?.lastActive = Date()  // the view being left starts counting as idle from now
         if opened.insert(p.id.uuidString).inserted { UserDefaults.standard.set(Array(opened), forKey: "opened") }
         active.lastActive = Date()
-        active.frame = container.bounds
+        place(active)
         refreshIfStale(active)
         if lastShown !== active, active.revealed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             active.alphaValue = 0
@@ -1394,6 +1402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         updatePlaceholder()
         updateProgress()
         saveState()
+        if memory == .lowest { DispatchQueue.main.async { self.trimViews() } }  // drop the view just left
     }
 
     /// The window title names the profile and view. If the page has gone somewhere
@@ -1556,6 +1565,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let tab = webView as? Tab {
             tab.loadedAt = Date()
             reveal(tab)
+            // Reaching Gmail means you are signed in, whatever the feed said before.
+            if tab.mobile, tab.url?.host == Provider.google.host(.mail), signedOut.remove(tab.profileID) != nil,
+               let p = profiles.first(where: { $0.id == tab.profileID }) { checkFeed(p) }
         }
         if let feed = webView as? FeedView { readFeed(feed) }
     }
@@ -1667,13 +1679,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             .sorted { $0.value.lastActive > $1.value.lastActive }
         for (rank, entry) in others.enumerated() {
             let age = now.timeIntervalSince(entry.value.lastActive)
-            if underPressure || age > idleLimit || (rank >= 2 && age >= 60) {
+            if underPressure || age > idleLimit || (memory.small && hidden && age > idleGrace) || (rank >= (memory.small ? 0 : 2) && age >= (memory == .lowest ? 0 : 60)) {
                 checkIdle(entry.value, key: entry.key)
             }
         }
-        if let since = hiddenSince, now.timeIntervalSince(since) > idleLimit, let tab = currentTab {
+        if let since = hiddenSince, now.timeIntervalSince(since) > (memory.small && !window.isMiniaturized && !NSApp.isHidden ? idleGrace : idleLimit), let tab = currentTab {
             checkIdle(tab, key: key(profiles[current], service))
         }
+    }
+
+    /// Once the window has been closed a while and no page is left, hands over to the tiny
+    /// idle program. Views holding a draft or playing media refuse to close, which keeps
+    /// MailCal whole until they are dealt with. A minimised or hidden window doesn't count.
+    var mayShrink: Bool {
+        guard memory.small, answered == nil, let window, !window.isVisible, !window.isMiniaturized, !NSApp.isHidden,
+              let since = hiddenSince else { return false }
+        return Date().timeIntervalSince(since) > idleGrace && tabs.isEmpty && pendingDownloads.isEmpty && NSApp.modalWindow == nil
+    }
+
+    func shrinkIfIdle() {
+        guard mayShrink else { return }
+        // A trial of the other feed that hasn't been confirmed yet is undone, not kept.
+        for (id, trial) in calibrating where trial.first != nil {
+            wholeInboxFeed.formSymmetricDifference([id.uuidString])
+            UserDefaults.standard.set(Array(wholeInboxFeed), forKey: "wholeInboxFeed")
+            feedSeen[id] = nil
+        }
+        calibrating.removeAll()
+        saveState()
+        handoff().save()
+        become("MailCalIdle")
+    }
+
+    func handoff() -> Handoff {
+        var h = Handoff()
+        h.accounts = profiles.map {
+            Handoff.Account(id: $0.id, google: $0.kind == .google, name: $0.name, hidden: $0.hideUnread == true,
+                            opened: opened.contains($0.id.uuidString), chats: $0.chats.map(\.rawValue))
+        }
+        h.background = backgroundCheck
+        h.sound = notificationSound
+        h.counts = textCounts
+        for (id, n) in unreadCounts { h.counts["\(id.uuidString)/0"] = n }
+        for (id, ids) in feedSeen { h.seen[id.uuidString] = ids }
+        for (id, retry) in feedRetries { h.retries[id.uuidString] = retry }
+        for (id, n) in feedStrikes { h.strikes[id.uuidString] = n }
+        h.unsupported = Set(feedUnsupported.map(\.uuidString))
+        h.signedOut = Set(signedOut.map(\.uuidString))
+        h.lastBurst = lastBurst
+        return h
+    }
+
+    /// Picks up the counts and known mail the idle program kept while the window was closed.
+    /// Used once: a normal launch long after must not announce or show old numbers.
+    func restoreHandoff() {
+        // Normally the idle program turns into this one. If macOS started a second copy
+        // instead, retire the idle one, so there is only ever one icon and one checker.
+        let idle = NSRunningApplication.runningApplications(withBundleIdentifier: "local.mailcal")
+            .filter { $0.processIdentifier != getpid() && $0.executableURL?.lastPathComponent == "MailCalIdle" }
+        idle.forEach { $0.terminate() }
+        guard CommandLine.arguments.contains("--resumed") || !idle.isEmpty, let h = Handoff.load() else { return }
+        for p in profiles {
+            let id = p.id.uuidString
+            unreadCounts[p.id] = h.counts["\(id)/0"]
+            for chat in p.chats { textCounts[key(p, chat)] = h.counts[key(p, chat)] }
+            feedSeen[p.id] = h.seen[id]
+            feedRetries[p.id] = h.retries[id]
+            feedStrikes[p.id] = h.strikes[id]
+            if h.unsupported.contains(id) { feedUnsupported.insert(p.id) }
+            if h.signedOut.contains(id) { signedOut.insert(p.id) }
+        }
+        lastBurst = h.lastBurst
     }
 
     // Inspect in an isolated JS world and return only a boolean. A failed check
@@ -1735,6 +1811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func housekeep() {
         let now = Date()
         trimViews()
+        shrinkIfIdle()
         for t in tabs.values where t.stale && !onScreen(t) { refreshIfStale(t) }  // a draft may be gone now
         guard backgroundCheck else { return }
         // One burst at a time, the longest-waiting view first, so checks never pile up.
@@ -1758,9 +1835,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         bursting.insert(k)
         burstSeen[k] = nil
         lastBurst[k] = Date()
-        let view = tab(p, s)
+        let view = tab(p, s, full: true)  // mobile Gmail shows no count to read
+        if memory.small { settleBurst(view, key: k, last: nil, steady: 0) }
         DispatchQueue.main.asyncAfter(deadline: .now() + burstLength) { [weak self, weak view] in
-            guard let self, let view, self.bursting.remove(k) != nil, self.tabs[k] === view else { return }
+            if let self, let view { self.endBurst(view, key: k) }
+        }
+    }
+
+    /// Ends a check early once its page has loaded and its count has held for ten seconds.
+    func settleBurst(_ view: Tab, key k: String, last: Int?, steady: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak view] in
+            guard let self, let view, self.bursting.contains(k), self.tabs[k] === view else { return }
+            // Timers on a page nobody can see may hardly run, so Messages' own report can
+            // fail to arrive. Ask the page instead; the answer is read on the next round.
+            if view.service == .messages, view.url?.host == Service.messages.host { self.askTexts(view) }
+            let seen = self.burstSeen[k]
+            let held = seen != nil && seen == last && !view.isLoading ? steady + 1 : 0
+            if held >= 5 { self.endBurst(view, key: k) } else { self.settleBurst(view, key: k, last: seen, steady: held) }
+        }
+    }
+
+    func askTexts(_ view: Tab) {
+        view.evaluateJavaScript("""
+        (function () {
+          var items = document.querySelectorAll('mws-conversation-list-item');
+          return items.length ? document.querySelectorAll('mws-conversation-list-item a[data-e2e-is-unread="true"]').length : -1;
+        })()
+        """) { [weak self, weak view] n, _ in
+            if let self, let view, let n = n as? Int, n >= 0, self.tabs.values.contains(where: { $0 === view }) { self.setCount(n, for: view) }
+        }
+    }
+
+    func endBurst(_ view: Tab, key k: String) {
+            guard bursting.remove(k) != nil, tabs[k] === view,
+                  let p = profiles.first(where: { $0.id == view.profileID }) else { return }
+            let s = view.service
+            if let answered { return answered(burstSeen[k].map(String.init) ?? "") }
             self.close(view, key: k)
             guard let seen = self.burstSeen.removeValue(forKey: k) else { return }
             let before = s == .mail ? self.unreadCounts[p.id] : self.textCounts[k]
@@ -1772,7 +1882,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                             title: s == .mail ? "New mail" : "New in \(s.label)",
                             body: "\(seen) unread", subtitle: self.profiles.count > 1 ? owner.name : nil)
             }
-        }
     }
 
     /// Records a count a page reported. A view open only for a check holds its reading
@@ -1831,10 +1940,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func checkFeed(_ p: Profile) {
         guard backgroundCheck, p.kind == .google, opened.contains(p.id.uuidString),
               !signedOut.contains(p.id), !feedUnsupported.contains(p.id),
-              tabs[key(p, .mail)] == nil else { return }
+              !pageReportsMail(p) else { return }
         if let retry = feedRetries[p.id], retry.due > Date() { return }
-        let label = wholeInboxFeed.contains(p.id.uuidString) ? "" : "/%5Esq_ig_i_personal"
-        guard feedViews[p.id] == nil, let url = URL(string: "https://mail.google.com/mail/u/0/feed/atom" + label) else { return }
+        guard feedViews[p.id] == nil, !feedsAsked.contains(p.id) else { return }
+        let whole = wholeInboxFeed.contains(p.id.uuidString)
+        guard memory.small, answered == nil else { return loadFeed(p, gmailFeedURL(whole: whole)) }
+        feedsAsked.insert(p.id)
+        fetchGmailFeed(p.id, whole: whole) { status, xml in
+            DispatchQueue.main.async {
+                self.feedsAsked.remove(p.id)
+                // The profile may have been removed, or checking turned off, meanwhile.
+                guard self.backgroundCheck, self.opened.contains(p.id.uuidString),
+                      self.profiles.contains(where: { $0.id == p.id && $0.kind == .google }) else { return }
+                // The cookie file can lag behind WebKit, so WebKit confirms any sign-out.
+                if (300..<400).contains(status) || status == 401 || status == 403 {
+                    guard self.feedViews[p.id] == nil, !self.pageReportsMail(p) else { return }
+                    return self.loadFeed(p, gmailFeedURL(whole: whole))
+                }
+                self.feedArrived(p.id, status: status, xml: xml)
+            }
+        }
+    }
+
+    /// Whether an open page is keeping this profile's mail count itself. Mobile Gmail doesn't.
+    func pageReportsMail(_ p: Profile) -> Bool { tabs[key(p, .mail)].map { !$0.mobile } ?? false }
+
+    func loadFeed(_ p: Profile, _ url: URL) {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: p.id)
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
@@ -1872,7 +2003,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func feedArrived(_ id: UUID, status: Int, xml: String) {
         guard backgroundCheck, let p = profiles.first(where: { $0.id == id }), p.kind == .google,
-              tabs[key(p, .mail)] == nil else { return }
+              !pageReportsMail(p) else { return }
+        if let answered { return answered("\(status)\n\(xml)") }
         // Transport failures never erase a count or imply sign-out.
         if status == 0 || status == 408 || status == 429 || status >= 500 {
             feedRetries[id, default: FeedRetry()].failed(at: Date())
@@ -1884,7 +2016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             unreadCounts[id] = 0
             return refreshUnread()
         }
-        guard status == 200, let count = xml.firstMatch(of: #/<fullcount>(\d+)</fullcount>/#).flatMap({ Int($0.1) }) else {
+        guard status == 200, let (count, entries) = parseFeed(xml) else {
             // Not a feed we can read. Only after three such answers in a row is the
             // account treated as having no feed and checked in bursts instead.
             feedStrikes[id, default: 0] += 1
@@ -1918,18 +2050,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         // Notify about messages that weren't in the feed last time. The first look after
         // an inbox closes only takes note of what's there, so nothing is announced twice.
-        var current: Set<String> = []
-        var fresh: [(id: String, from: String, subject: String)] = []
-        for entry in xml.components(separatedBy: "<entry>").dropFirst() {
-            guard let entryID = xmlText("id", in: entry) else { continue }
-            current.insert(entryID)
-            if let seen = feedSeen[id], !seen.contains(entryID) {
-                fresh.append((entryID, xmlText("name", in: entry) ?? "New mail", xmlText("title", in: entry) ?? ""))
-            }
-        }
-        feedSeen[id] = current
+        let fresh = feedSeen[id].map { seen in entries.filter { !seen.contains($0.id) } } ?? []
+        feedSeen[id] = Set(entries.map(\.id))
         for mail in fresh.prefix(3) {
-            notify(id: "\(id.uuidString)|\(Service.mail.rawValue)|feed.\(abs(mail.id.hashValue))",
+            notify(id: "\(id.uuidString)|\(Service.mail.rawValue)|feed.\(mail.id)",
                    title: String(mail.from.prefix(200)), body: String(mail.subject.prefix(500)),
                    subtitle: profiles.count > 1 ? p.name : nil)
         }
@@ -2233,7 +2357,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             safe.insert(charactersIn: "-._~")
             if let encoded = mailto.absoluteString.addingPercentEncoding(withAllowedCharacters: safe),
                let url = URL(string: "https://mail.google.com/mail/?extsrc=mailto&url=\(encoded)") {
-                tab(p, .mail).load(URLRequest(url: url))
+                // Mobile Gmail may not take a prefilled message, so this one uses the full page.
+                if let open = tabs[key(p, .mail)], open.mobile { close(open, key: key(p, .mail)) }
+                tab(p, .mail, full: true).load(URLRequest(url: url))
             }
         }
         // Hostinger has no address that starts a message, so its mail is just brought forward.
@@ -2325,6 +2451,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 if let error { NSLog("MailCal: couldn't post notification (%@)", error.localizedDescription) }
             }
         }
+    }
+
+    @objc func setMemory(_ sender: NSMenuItem) {
+        guard let mode = MemoryMode(rawValue: sender.tag), mode != memory else { return }
+        memory = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "memory")
+        sender.menu?.items.forEach { $0.state = $0 === sender ? .on : .off }
+        // Open pages keep their form until they are next opened, so nothing typed is lost.
+        housekeep()
     }
 
     @objc func toggleSound(_ sender: NSMenuItem) {
@@ -2485,6 +2620,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 return decisionHandler(.cancel)
             }
         }
+        // Sign-in pages see the ordinary browser name; only Gmail itself is asked for its
+        // mobile page.
+        if tab.mobile, action.request.httpMethod == "GET" {
+            let agent = url.host == Provider.google.host(.mail) ? tab.agent : nil
+            if (tab.customUserAgent ?? "").isEmpty != (agent == nil) {
+                tab.customUserAgent = agent
+                tab.load(action.request)
+                return decisionHandler(.cancel)
+            }
+        }
         decisionHandler(.allow)
     }
 
@@ -2630,8 +2775,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 }
 
+var checkActivity: NSObjectProtocol?
+
+/// Runs one check in a process of its own for the idle program: no window, no Dock icon.
+/// Prints the answer and exits.
+func runCheck(_ kind: String, _ target: String, with delegate: AppDelegate) {
+    delegate.loadState()
+    delegate.window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760), styleMask: [], backing: .buffered, defer: true)
+    delegate.window.contentView = delegate.container
+    delegate.answered = { answer in
+        FileHandle.standardOutput.write(Data(answer.utf8))
+        exit(answer.isEmpty ? 1 : 0)
+    }
+    let parts = target.split(separator: "/").map(String.init)
+    guard let p = delegate.profiles.first(where: { $0.id.uuidString == parts.first }) else { exit(1) }
+    checkActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Checking for messages")
+    // Ends with the program that asked, so it never outlives a reopened window.
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in if getppid() == 1 { exit(1) } }
+    if kind == "--feed" {
+        delegate.checkFeed(p)
+    } else if parts.count == 2, let s = Int(parts[1]).flatMap(Service.init(rawValue:)) {
+        let rules = #"[{"trigger":{"url-filter":".","resource-type":["image","font","media"]},"action":{"type":"block"}}]"#
+        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "count-only", encodedContentRuleList: rules) { list, _ in
+            delegate.countOnly = list
+            delegate.burst(p, s)
+        }
+    } else {
+        exit(1)
+    }
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
+let arguments = CommandLine.arguments
+if arguments.count == 3, ["--count", "--feed"].contains(arguments[1]) {
+    app.setActivationPolicy(.prohibited)
+    runCheck(arguments[1], arguments[2], with: delegate)
+    app.run()
+}
+if arguments.count >= 3, arguments[1] == "--open" { delegate.pendingMailto = URL(string: arguments[2]) }
+if arguments.count >= 3, arguments[1] == "--notification" { delegate.pendingNotification = arguments[2] }
 app.delegate = delegate
 app.setActivationPolicy(.regular)
 app.run()

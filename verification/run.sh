@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 git diff --check
 plutil -lint Info.plist
 mkdir "$work/icon"
-cp main.swift Info.plist build.sh "$work/"
+cp -R main.swift Shared.swift idle Info.plist build.sh "$work/"
 cp icon/AppIcon.icns "$work/icon/"
 ( cd "$work" && sh build.sh && codesign --verify --strict MailCal.app &&
   stat -f 'Optimized executable: %z bytes' MailCal.app/Contents/MacOS/MailCal )
@@ -16,7 +16,7 @@ mv "$work/main.swift" "$work/source.swift"
 grep -qx 'let app = NSApplication.shared' "$work/source.swift"
 sed '/^let app = NSApplication.shared$/,$d' "$work/source.swift" > "$work/main.swift"
 cat verification/Views.swift >> "$work/main.swift"
-swiftc -warnings-as-errors -o "$work/views" "$work/main.swift"
+swiftc -warnings-as-errors -o "$work/views" "$work/Shared.swift" "$work/main.swift"
 for trial in 1 2 3; do
     echo "Trial $trial/3"
     "$work/views"

@@ -3,8 +3,8 @@
 A small native macOS app that gives webmail and its calendar their own window, with
 separate sign-ins per account. Links to anything else open in Chrome.
 
-It is a thin shell around the system's WebKit: one Swift file, no bundled browser
-engine, and a binary of a few hundred kilobytes. It supports Gmail with Google
+It is a thin shell around the system's WebKit: a few Swift files, no bundled browser
+engine, and two programs of under a megabyte each. It supports Gmail with Google
 Calendar, and Hostinger mail with Hostinger calendar.
 
 ![MailCal showing a Gmail inbox, with profiles, Messages and Messenger in the sidebar](screenshot.png)
@@ -71,23 +71,36 @@ the mail site's own settings.
 
 ## Memory
 
-The pages are what cost memory, not the app: a Gmail inbox can take several hundred
-megabytes. MailCal keeps that down in two ways.
+The pages are what cost memory, not the app: Gmail's full page takes around 550 MB.
+**MailCal → Memory Use** chooses how hard to work at that. A change applies to pages
+opened from then on.
 
-- **Recent views stay ready.** At each minute check MailCal keeps the selected
-  view and two recent views. Older views get at least a minute before closing.
-  Under memory pressure even recent background views may close. The idle limit
-  is 15 minutes, including the selection in a closed or minimised window.
-  MailCal skips loading pages and checks for common draft fields and playing
-  media before closing. Custom editors, uploads and cross-origin frames can hide
-  unsaved work. Save important changes before switching.
-- **Background checking doesn't keep pages loaded.** For Gmail profiles with no page
-  open, MailCal asks Gmail's small unread feed once a minute, in a hidden script-less
-  view that is discarded straight away. After temporary failures the retry delay
-  doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages and Messenger have no
-  such feed, so each is opened out of sight for about 45 seconds every five minutes,
-  one at a time, to read its unread count, then closed. A new message there can
-  therefore show several minutes late, longer with many accounts, announced by its count only.
+| | Gmail | Calendar | Views kept ready | Window closed |
+|---|---|---|---|---|
+| **Standard** | Full page | Full page | The selected one and two recent | Pages close after 15 minutes |
+| **Low** (default) | Google's tablet page | Full page | The selected one, others for a minute | Shrinks after 30 seconds |
+| **Lowest** | Google's phone page, in a narrow column | Full page, icons shown as words | The selected one only | Shrinks after 30 seconds |
+
+- **Shrinking.** In Low and Lowest, 30 seconds after you close the window MailCal replaces
+  itself with MailCalIdle, a small program without WebKit. It keeps the Dock icon, badge and
+  notifications, and turns back into MailCal when you click the icon, a notification or an
+  email link. Your page loads afresh then. Minimising or hiding the window doesn't shrink it.
+- **Tablet and phone Gmail are simpler.** They lack some of the full page's features, and the
+  tablet page opens the top message by itself, which may mark it read. Their mail is counted
+  and announced by the once-a-minute check. An email link still opens the full page. Google
+  could withdraw either page; choose Standard if they stop working.
+- **Unsaved work.** MailCal skips loading pages and checks for common draft fields and playing
+  media before closing a page, and never shrinks while such a page is open. Custom editors,
+  uploads and cross-origin frames can hide unsaved work. Save important changes before
+  switching. Under memory pressure even recent background views may close.
+- **Background checking doesn't keep pages loaded.** Once a minute MailCal asks Gmail's small
+  unread feed about each Gmail profile that has no full page open. After temporary failures the
+  retry delay doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages
+  and Messenger have no such feed, so each is opened out of sight every five minutes, one at a
+  time, to read its unread count, then closed: after about 45 seconds in Standard, or once the
+  count settles in the others. Memory use rises by a few hundred megabytes while that happens.
+  A new message there can show several minutes late, longer with many accounts, announced by
+  its count only.
 
 Turn off **Profiles → Check All Profiles in Background** to stop background checking
 altogether. Only profiles you have opened yourself are ever checked.
@@ -116,6 +129,12 @@ altogether. Only profiles you have opened yourself are ever checked.
 - **Use one Google account per profile.** Background checking asks about the first
   signed-in Google account in a profile, so adding a second account inside one profile
   gives the wrong unread count. Make a separate profile instead.
+- **In Low and Lowest, MailCal reads its own cookie file.** To ask for the unread feed without
+  starting WebKit, it reads the cookies WebKit saved for that profile and sends them only to
+  `https://mail.google.com`, refusing redirects. They are not copied anywhere. In Standard,
+  WebKit sends them itself.
+- **It names itself as an iPad or iPhone to Gmail** in Low and Lowest, which is how Google
+  chooses the lighter page. Sign-in pages see the usual name.
 - **Notification permission is for the whole app**, not per profile.
 - **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
   view is lost.
@@ -131,7 +150,8 @@ MailCal has no server and no analytics. Beyond what the mail and calendar pages 
 themselves, the app makes two kinds of request of its own: the account photo, and the
 Gmail unread feed described above.
 
-Profiles and settings are in the app's preferences (`local.mailcal`), sign-in data is
+Profiles, settings, unread counts and the IDs of mail already announced are in the app's
+preferences (`local.mailcal`), sign-in data is
 in WebKit's per-profile stores, and cached account photos are in
 `~/Library/Application Support/MailCal/avatars`.
 

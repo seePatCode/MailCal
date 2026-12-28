@@ -8,6 +8,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 [ -f icon/AppIcon.icns ] && cp icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Match LSMinimumSystemVersion in Info.plist; newer toolchains otherwise target their own macOS.
-swiftc -O -target "$(uname -m)-apple-macos14.0" -o "$APP/Contents/MacOS/MailCal" main.swift
+TARGET="$(uname -m)-apple-macos14.0"
+swiftc -O -target "$TARGET" -o "$APP/Contents/MacOS/MailCal" Shared.swift main.swift &
+# What MailCal turns into while its window is closed. It must not link WebKit.
+swiftc -Osize -target "$TARGET" -o "$APP/Contents/MacOS/MailCalIdle" Shared.swift idle/main.swift
+wait $!
+codesign --force --sign - "$APP/Contents/MacOS/MailCalIdle"
 codesign --force --sign - "$APP"
 echo "Built $APP"

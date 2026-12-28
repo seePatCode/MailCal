@@ -24,6 +24,9 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | Gmail history state | Internal navigation input kept clean inboxes alive | Expire the clean inbox and preserve all six editor and lookalike cases |
 | Equal feed totals | Rebuilt the sidebar every time | Process new feed entries, redraw only when the count changes |
 | Opening a profile | Generic spinner and loading bar | Show the selected profile until reveal, respect Reduce Motion, stop on error, and skip the loader on warm switches |
+| Low and Lowest memory modes | Not present | Keep only the selection, drafts and (in Low) views left in the last minute |
+| Closed window in those modes | WebKit stayed loaded | Ready to shrink after 30 seconds with no page left; never with a draft, an open window or in Standard |
+| Idle checks | Each feed used a WebKit page | Announce new mail once, keep counts through outages, schedule fallbacks; damaged cookie files never crash and cookies match only Google over HTTPS |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence
@@ -32,6 +35,26 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 - Added per-profile retry delays and tested simulated outages, recovery and duplicate timeout callbacks. Timing uses a virtual clock. A real timer can fire later.
 - The initial Gmail fixture reported 30 searches and correct counts. Caching a connected link reduced the searches to one. Replacing the node still updated the count.
 - Review found asynchronous closure could skip the initial Gmail feed snapshot for one tick. The close callback now runs the same eligibility checks as the timer.
+
+## Measured on one Mac, 28 December 2026
+
+Physical footprint of one signed-in inbox's page process, and of the whole app. One account,
+one machine and few samples, so treat these as a guide rather than a gate.
+
+| | Standard | Low | Lowest |
+|---|---|---|---|
+| Gmail page | 551–622 MB | 138–223 MB | 58–78 MB |
+| Calendar page | 336 MB | 336 MB | 211–247 MB |
+| Window closed, five minutes: median / mean / peak | 71 / 127 / 621 MB (old build) | 14.5 / 41 / 462 MB | not measured |
+
+The old build's closed-window figure starts after its pages have expired, using a copy that
+expired them after 30 seconds. The real one holds them for 15 minutes first. Tablet Gmail's
+range is mostly drawing buffers, which macOS reclaims in its own time.
+
+Findings behind the design: phone Gmail stretched across a 1500-point window took 161 MB, of
+which 126 MB was drawing buffers, hence the narrow column. Lockdown Mode saved about 210 MB on
+full Gmail but left Messages blank and Messenger unfinished. Blocking Gmail's side-panel hosts and
+turning off single JIT tiers saved nothing measurable.
 
 ## Measuring the running app
 

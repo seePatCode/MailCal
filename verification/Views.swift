@@ -3,6 +3,7 @@ let app = NSApplication.shared
 let subject = AppDelegate()
 subject.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
 subject.service = .calendar
+subject.memory = .standard  // the original gates; the low-memory modes have their own below
 func spin(_ seconds: Double) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
 }
@@ -224,3 +225,129 @@ loading.current = 0
 loading.updatePlaceholder()
 expect(loading.placeholder.isHidden, "warm switch flashed a loader")
 print("PASS loading transitions")
+
+// Low-memory modes. Everything below is synthetic: no account, cookie or network is used.
+let lean = AppDelegate()
+lean.memory = .low
+lean.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+lean.service = .calendar
+func leanView(_ name: String, _ age: Double, _ html: String, _ service: Service = .calendar, baseURL: URL? = nil) {
+    let profile = Profile(id: UUID(), name: name)
+    lean.profiles.append(profile)
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    let view = Tab(frame: .zero, configuration: config)
+    view.profileID = profile.id
+    view.service = service
+    view.lastActive = Date().addingTimeInterval(-age)
+    lean.tabs[lean.key(profile, service)] = view
+    view.loadHTMLString("<!doctype html><body>" + html, baseURL: baseURL)
+}
+func leanLeft() -> [String] {
+    lean.profiles.filter { p in lean.tabs.keys.contains { $0.hasPrefix(p.id.uuidString) } }.map(\.name)
+}
+func leanReady() {
+    let limit = Date().addingTimeInterval(20)
+    while lean.tabs.values.contains(where: { $0.isLoading }), Date() < limit { spin(0.05) }
+}
+leanView("open", 5, "clean")
+leanView("justLeft", 31, "clean")
+leanView("older", 90, "clean")
+leanView("writing", 90, "<div contenteditable=true>unsent</div>")
+leanReady()
+lean.window.setFrame(NSRect(x: 0, y: 0, width: 200, height: 100), display: false)
+lean.window.orderFrontRegardless()
+lean.trimViews()
+spin(1)
+print("Low memory, window open:", leanLeft())
+expect(leanLeft() == ["open", "justLeft", "writing"], "low memory should keep only the selection, recent switches and drafts")
+lean.memory = .lowest
+lean.trimViews()
+spin(1)
+expect(leanLeft() == ["open", "writing"], "Lowest should keep only the selection and drafts")
+lean.memory = .low
+lean.window.orderOut(nil)
+lean.hiddenSince = Date().addingTimeInterval(-10)
+lean.trimViews()
+spin(1)
+expect(leanLeft().contains("open") && !lean.mayShrink, "shrank before the grace period")
+lean.hiddenSince = Date().addingTimeInterval(-31)
+lean.trimViews()
+spin(1)
+print("Low memory, window closed:", leanLeft())
+expect(leanLeft() == ["writing"] && !lean.mayShrink, "a draft must keep MailCal whole")
+for (k, t) in lean.tabs { lean.close(t, key: k) }
+expect(lean.mayShrink, "an empty closed window should shrink")
+lean.window.orderFrontRegardless()
+expect(!lean.mayShrink, "an open window must never shrink")
+lean.window.orderOut(nil)
+lean.memory = .standard
+expect(!lean.mayShrink, "Standard mode must never shrink")
+
+// Mobile Gmail reports no count, so the feed keeps counting beside it; the full page takes over.
+lean.memory = .low
+leanView("mail", 5, "clean", .mail)
+let mailProfile = lean.profiles.last!
+expect(lean.pageReportsMail(mailProfile), "full Gmail reports its own count")
+let mailTab = lean.tabs[lean.key(mailProfile, .mail)]!
+mailTab.agent = MemoryMode.low.gmailAgent
+lean.memory = .standard
+expect(!lean.pageReportsMail(mailProfile), "changing mode must not change what an open page is")
+lean.memory = .low
+lean.sidebarPending = true
+lean.feedArrived(mailProfile.id, status: 200, xml: "<fullcount>4</fullcount>")
+expect(lean.unreadCounts[mailProfile.id] == 4, "feed ignored beside mobile Gmail")
+
+expect(MemoryMode.standard.gmailAgent == nil, "Standard must use full Gmail")
+
+// State passed between the two programs.
+lean.opened.insert(mailProfile.id.uuidString)
+lean.textCounts[lean.key(mailProfile, .messenger)] = 2
+let packed = try! JSONEncoder().encode(lean.handoff())
+var state = try! JSONDecoder().decode(Handoff.self, from: packed)
+let account = mailProfile.id.uuidString
+expect(state.badge == 4, "badge must skip chats that are switched off")
+func entry(_ id: String) -> String { "<entry><title>T &amp; U</title><id>\(id)</id><author><name>N</name></author></entry>" }
+expect(state.feedArrived(account, status: 200, xml: "<fullcount>1</fullcount>" + entry("a"), at: start).isEmpty == false
+       || state.seen[account] == ["a"], "feed baseline")
+let news = state.feedArrived(account, status: 200, xml: "<fullcount>2</fullcount>" + entry("a") + entry("b"), at: start)
+expect(news.map(\.id) == ["b"] && news[0].subject == "T & U" && news[0].from == "N", "new mail not announced exactly once")
+expect(state.feedArrived(account, status: 200, xml: "<fullcount>2</fullcount>" + entry("a") + entry("b"), at: start).isEmpty, "mail announced twice")
+for status in [0, 408, 429, 500, 503] { _ = state.feedArrived(account, status: status, xml: "", at: start) }
+expect(state.badge == 2 && state.retries[account]?.delay == 900, "an outage erased a count")
+for _ in 0..<3 { _ = state.feedArrived(account, status: 200, xml: "<html>", at: start) }
+expect(state.unsupported == [account] && state.badge == 2, "unreadable feed fallback")
+expect(state.dueBurst(at: start, every: 300) == account + "/0", "fallback check not scheduled")
+state.lastBurst[account + "/0"] = start
+expect(state.dueBurst(at: start.addingTimeInterval(299), every: 300) == nil, "checked too often")
+_ = state.feedArrived(account, status: 302, xml: "", at: start)
+expect(state.signedOut == [account] && state.badge == 0, "sign-out")
+
+// WebKit's cookie file: a synthetic one, then every truncation and a sweep of damaged bytes.
+func little(_ n: Int) -> [UInt8] { (0..<4).map { UInt8(n >> (8 * $0) & 255) } }
+let texts = [".google.com", "SID", "/", "v=1"].map { Array($0.utf8) + [0] }
+var record = [UInt8](), offsets = [Int](), at = 56
+for text in texts { offsets.append(at); at += text.count }
+record += little(at) + little(0) + little(5) + little(0) + offsets.flatMap(little) + little(0) + little(0)
+record += withUnsafeBytes(of: 4_000_000_000.0) { Array($0) } + withUnsafeBytes(of: 0.0) { Array($0) } + texts.flatMap { $0 }
+let pageBytes = [0, 0, 1, 0] + little(1) + little(16) + little(0) + record
+let jar = Array("cook".utf8) + [0, 0, 0, 1] + little(pageBytes.count).reversed() + pageBytes
+let read = parseCookieFile(Data(jar))
+expect(read.count == 1 && read[0].domain == ".google.com" && read[0].name == "SID" && read[0].value == "v=1" && read[0].isSecure, "cookie file")
+let gmail1 = gmailFeedURL(whole: false)
+expect(cookies(read, for: gmail1).count == 1 && gmail1.host == "mail.google.com", "cookie not sent to Gmail")
+for other in ["http://mail.google.com/", "https://google.com.evil.test/", "https://evilgoogle.com/"] {
+    expect(cookies(read, for: URL(string: other)!).isEmpty, "cookie offered to " + other)
+}
+for n in 0..<jar.count { _ = parseCookieFile(Data(jar.prefix(n))) }
+for n in 0..<jar.count { for value in [UInt8(0), 127, 255] { var bad = jar; bad[n] = value; _ = parseCookieFile(Data(bad)) } }
+// Messages is asked for its count directly: its own timer may not run while unseen.
+func item(_ unread: Bool) -> String { "<mws-conversation-list-item><a data-e2e-is-unread=\"\(unread)\"></a></mws-conversation-list-item>" }
+leanView("texts", 5, item(true) + item(false) + item(true), .messages)
+let texter = lean.profiles.last!, textsTab = lean.tabs[lean.key(texter, .messages)]!
+while textsTab.isLoading { spin(0.05) }
+lean.askTexts(textsTab)
+spin(0.5)
+expect(lean.textCounts[lean.key(texter, .messages)] == 2, "Messages count not read from an unseen page")
+print("PASS low-memory modes")
+exit(0)
