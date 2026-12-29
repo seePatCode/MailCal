@@ -69,6 +69,8 @@ final class Tab: WKWebView {
     var failure: String?  // why the last load failed, if it did
     var loadedAt = Date()  // when this page was last loaded or reloaded
     var ready = false  // its main list has been on screen
+    var counted: Int?  // the last count this page itself gave
+    var labelled = false  // its own unread counter has been read, so its title is no longer needed
     var stale = false  // its count rose out of sight, so what it shows may be out of date
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
@@ -197,9 +199,38 @@ func chromeProfiles() -> [(dir: String, name: String)] {
     }.sorted { $0.dir < $1.dir }
 }
 
+/// Reads the unread count from wherever each page itself keeps it, or -1 when it can't be told
+/// yet. Titles are no substitute: Messenger's leaves chats out, and Hostinger's follows the
+/// folder you are in. Used both inside the page and from the app, because the timers of a
+/// page nobody can see hardly run.
+let countScript = """
+function mailcalCount() {
+  var all = function (s) { return document.querySelectorAll(s); }, m;
+  if (location.host === 'messages.google.com') {
+    if (/^.web.(welcome|authentication)/.test(location.pathname)) return 0;
+    return all('mws-conversation-list-item').length ? all('mws-conversation-list-item a[data-e2e-is-unread="true"]').length : -1;
+  }
+  if (location.host === 'www.messenger.com') {
+    var links = all('a[aria-label^="Chats"]');
+    for (var i = 0; i < links.length; i++) {
+      m = /^Chats(?:[^0-9a-z]+([0-9,]+)[+]? unread.*)?$/i.exec(links[i].getAttribute('aria-label').trim());
+      // Without a number it means none, but only once the chats themselves are there.
+      if (m && (m[1] || all('[role=row]').length)) return m[1] ? parseInt(m[1].replace(/,/g, ''), 10) : 0;
+    }
+    return document.querySelector('form input[name="pass"]') ? 0 : -1;
+  }
+  if (location.host === 'mail.hostinger.com') {
+    var box = document.querySelector('[data-qa="inbox-unread-count"]'), text = box ? box.textContent.replace(/[,+\\s]/g, '') : '';
+    return /^[0-9]+$/.test(text) ? parseInt(text, 10) : -1;
+  }
+  return -1;
+}
+"""
+
 // Runs in every frame before the page's own scripts.
 let pageScript = """
 (function () {
+\(countScript)
   var host = location.host;
 
   // Passkeys can't work in an embedded web view, so report them as unavailable and
@@ -298,13 +329,16 @@ let pageScript = """
     };
     setInterval(function () {
       if (!iconSent) reportIcon();
-      if (!isTexts) return;
-      var items = document.querySelectorAll('mws-conversation-list-item'), n = 0;
-      for (var i = 0; i < items.length; i++) {
-        if (items[i].querySelector('a[data-e2e-is-unread="true"]')) n++;
-      }
-      if (items.length && n !== lastTexts) { lastTexts = n; post({ type: 'texts', id: 'texts', count: n }); }
+      var n = mailcalCount();
+      if (n >= 0 && n !== lastTexts) { lastTexts = n; post({ type: 'texts', id: 'texts', count: n }); }
     }, 3000);
+  }
+  if (window.top === window && host === 'mail.hostinger.com') {
+    var lastBox = -1;
+    setInterval(function () {
+      var n = mailcalCount();
+      if (n >= 0 && n !== lastBox) { lastBox = n; post({ type: 'unread', id: 'unread', count: n }); }
+    }, 2000);
   }
   if (window.top === window && host === 'mail.google.com') {
     // The page title only carries the unread count on the inbox list. The Inbox link in
@@ -499,11 +533,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }()
     var chatIconsAsked: Set<Service> = []
     /// Gmail's title counts only the Primary tab when an inbox has category tabs, and so
-    /// does the feed check by default. Profiles whose inbox proved to count everything
-    /// are listed here; `calibrating` holds a count seen in the page to compare against.
+    /// does the feed check by default. Profiles whose inbox has no tabs, and so counts everything,
+    /// are listed here.
     var wholeInboxFeed = Set(UserDefaults.standard.stringArray(forKey: "wholeInboxFeed") ?? [])
-    var titleCounts: [UUID: Int] = [:]
-    var calibrating: [UUID: (target: Int, first: Int?)] = [:]
+    var feedBeside: [UUID: Int] = [:]         // the feed's last total while its inbox is open
+    /// Profiles whose feed and inbox page have been seen to agree (saved).
+    var trustedFeeds: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "trustedFeeds") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: "trustedFeeds") }
+    }
     var feedSeen: [UUID: Set<String>] = [:]   // Gmail feed entries already known, per profile
     var feedUnsupported: Set<UUID> = []       // profiles whose Gmail offers no unread feed
     var signedOut: Set<UUID> = []             // profiles the feed found signed out; left alone until opened
@@ -517,6 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var lastBurst: [String: Date] = [:]       // by view key
     var bursting: Set<String> = []            // views open only for a check
     var burstSeen: [String: Int] = [:]        // the latest count a burst has read
+    var missed: Set<String> = []              // views whose last check read nothing; tried once more soon
     var housekeeping: Timer?
     var pressure: DispatchSourceMemoryPressure?
     var lastInput = Date.distantPast          // your last click or keypress in the page area
@@ -1606,6 +1645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             tab.loadedAt = Date()
             reveal(tab)
             // Signed out: what was kept for quick opening is no longer theirs to see.
+            checkSignIn(tab)
             if tab.url?.host == "accounts.google.com" {
                 frames.forget("\(tab.profileID.uuidString)/\(tab.service.rawValue)")
                 if tab.service == .mail { UnreadList.set([], for: tab.profileID.uuidString) }
@@ -1701,30 +1741,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // Gmail's inbox title looks like "Inbox (37) - you@example.com - Gmail". Other
         // views (a message, a search) carry no count, so keep the last known one.
         if tab.service.standalone {
-            // Messenger leads its title with the count, as in "(2) Messenger", and now and
-            // then swaps in "Someone messaged you", which says nothing about the count.
-            // Messages is counted from the page itself, so its title is only a bonus.
-            guard tab.url?.host?.lowercased() == tab.service.host, let title = tab.title, !title.isEmpty else { return }
-            if let match = title.firstMatch(of: #/^\((\d+)\+?\)/#), let n = Int(match.1) {
-                setCount(n, for: tab)
-            } else if tab.service == .messenger, title.hasPrefix("Messenger") {
-                setCount(0, for: tab)
-            }
-            return
+            // Messenger leads its title with a count, as in "(2) Messenger", but leaves some
+            // chats out of it, so it only fills in until the page's own counter is read.
+            guard !tab.labelled, tab.url?.host?.lowercased() == tab.service.host, let title = tab.title,
+                  let match = title.firstMatch(of: #/^\((\d+)\+?\)/#), let n = Int(match.1) else { return }
+            return setCount(n, for: tab)
         }
         guard tab.service == .mail, let title = tab.title,
               tab.url?.host?.lowercased() == tab.provider.host(.mail) else { return }
         if tab.provider == .google {
             guard let match = title.firstMatch(of: #/^Inbox(?: \(([\d,]+)\))? - /#) else { return }
-            unreadCounts[tab.profileID] = min(match.1.flatMap { Int($0.filter(\.isNumber)) } ?? 0, maxUnread)
-            titleCounts[tab.profileID] = unreadCounts[tab.profileID]
-        } else {
-            // Hostinger leads its title with the count, as in "(12) Inbox - you@example.com".
-            // Anchored to the start so a number in a message's subject is never mistaken for it.
-            guard !title.isEmpty else { return }
-            return setCount(title.firstMatch(of: #/^\((\d+)\)/#).flatMap { Int($0.1) } ?? 0, for: tab)
+            setCount(match.1.flatMap { Int($0.filter(\.isNumber)) } ?? 0, for: tab)
+        } else if !tab.labelled, let match = title.firstMatch(of: #/^\((\d+)\) Inbox - /#), let n = Int(match.1) {
+            // Every Hostinger folder leads its title with its own count, so only the inbox's will do.
+            setCount(n, for: tab)
         }
-        refreshUnread()
     }
 
     // MARK: Memory and background checking
@@ -1759,13 +1790,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func shrinkIfIdle() {
         guard mayShrink else { return }
-        // A trial of the other feed that hasn't been confirmed yet is undone, not kept.
-        for (id, trial) in calibrating where trial.first != nil {
-            wholeInboxFeed.formSymmetricDifference([id.uuidString])
-            UserDefaults.standard.set(Array(wholeInboxFeed), forKey: "wholeInboxFeed")
-            feedSeen[id] = nil
-        }
-        calibrating.removeAll()
         saveState()
         handoff().save()
         if memory == .none { return NSApp.terminate(nil) }  // macOS runs the checks from here
@@ -1788,6 +1812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         h.unsupported = Set(feedUnsupported.map(\.uuidString))
         h.signedOut = Set(signedOut.map(\.uuidString))
         h.lastBurst = lastBurst
+        h.missed = missed
         return h
     }
 
@@ -1811,6 +1836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if h.signedOut.contains(id) { signedOut.insert(p.id) }
         }
         lastBurst = h.lastBurst
+        missed = h.missed ?? []
     }
 
     // Inspect in an isolated JS world and return only a boolean. A failed check
@@ -1870,12 +1896,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     /// Runs once a minute. Closes views nobody has looked at for a while, and keeps an eye
     /// on mail for profiles that have no page open, without loading a whole inbox to do it.
     @objc func housekeep() {
-        let now = Date()
         trimViews()
         shrinkIfIdle()
         for t in tabs.values where t.stale && !onScreen(t) { refreshIfStale(t) }  // a draft may be gone now
         warmNext()
+        for t in tabs.values where !t.isLoading { askCount(t) }
         guard backgroundCheck else { return }
+        burstIfDue()
+        for p in profiles { checkFeed(p) }
+    }
+
+    func burstIfDue() {
+        guard backgroundCheck, answered == nil else { return }
+        let now = Date()
         // One burst at a time, the longest-waiting view first, so checks never pile up.
         let every = pageCheckInterval()
         var due: [(Profile, Service, Date)] = []
@@ -1889,7 +1922,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             }
         }
         if bursting.isEmpty, let next = due.min(by: { $0.2 < $1.2 }) { burst(next.0, next.1) }
-        for p in profiles { checkFeed(p) }
     }
 
     /// Loads a view out of sight just long enough to read its unread count, then closes it.
@@ -1910,23 +1942,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func settleBurst(_ view: Tab, key k: String, last: Int?, steady: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak view] in
             guard let self, let view, self.bursting.contains(k), self.tabs[k] === view else { return }
-            // Timers on a page nobody can see may hardly run, so Messages' own report can
+            // Timers on a page nobody can see may hardly run, so its own report can
             // fail to arrive. Ask the page instead; the answer is read on the next round.
-            if view.service == .messages, view.url?.host == Service.messages.host { self.askTexts(view) }
+            self.askCount(view)
             let seen = self.burstSeen[k]
             let held = seen != nil && seen == last && !view.isLoading ? steady + 1 : 0
             if held >= 5 { self.endBurst(view, key: k) } else { self.settleBurst(view, key: k, last: seen, steady: held) }
         }
     }
 
-    func askTexts(_ view: Tab) {
-        view.evaluateJavaScript("""
-        (function () {
-          var items = document.querySelectorAll('mws-conversation-list-item');
-          return items.length ? document.querySelectorAll('mws-conversation-list-item a[data-e2e-is-unread="true"]').length : -1;
-        })()
-        """) { [weak self, weak view] n, _ in
-            if let self, let view, let n = n as? Int, n >= 0, self.tabs.values.contains(where: { $0 === view }) { self.setCount(n, for: view) }
+    /// Asks a page for its count now. Gmail also says whether its inbox has category tabs,
+    /// which decides the feed that counts the same mail.
+    func askCount(_ view: Tab) {
+        guard view.service == .mail || view.service.standalone,
+              view.url?.host?.lowercased() == view.provider.host(view.service) else { return }
+        if view.service == .mail, view.provider == .google {
+            return view.evaluateJavaScript("""
+            (function () {
+              if (location.hash && !/^#inbox($|[?])/.test(location.hash)) return -1;
+              if (document.querySelector('[role=tab][aria-label^="Primary"]')) return 1;
+              return document.querySelector('tr.zA') ? 0 : -1;
+            })()
+            """) { [weak self, weak view] tabbed, _ in
+                if let self, let view, let tabbed = tabbed as? Int, tabbed >= 0 { self.useFeed(whole: tabbed == 0, for: view.profileID) }
+            }
+        }
+        view.evaluateJavaScript(countScript + "mailcalCount()") { [weak self, weak view] n, _ in
+            guard let self, let view, let n = n as? Int, n >= 0, self.tabs.values.contains(where: { $0 === view }) else { return }
+            view.labelled = true
+            self.setCount(n, for: view)
+        }
+    }
+
+    func useFeed(whole: Bool, for id: UUID) {
+        guard wholeInboxFeed.contains(id.uuidString) != whole else { return }
+        wholeInboxFeed.formSymmetricDifference([id.uuidString])
+        UserDefaults.standard.set(Array(wholeInboxFeed), forKey: "wholeInboxFeed")
+        feedSeen[id] = nil
+        feedBeside[id] = nil
+        trustedFeeds.remove(id.uuidString)
+    }
+
+    /// An open Gmail page can take many minutes to notice a change made elsewhere, so the
+    /// feed is asked as well and whichever moved last is right. Only a feed once seen to agree
+    /// with this inbox may do that: some inboxes are laid out in ways no feed follows.
+    func compareFeed(_ id: UUID, _ total: Int, with tab: Tab) {
+        guard let shown = tab.counted else { return }
+        let total = min(total, maxUnread), last = feedBeside.updateValue(total, forKey: id)
+        if total == shown, !trustedFeeds.contains(id.uuidString) { trustedFeeds.insert(id.uuidString) }
+        guard trustedFeeds.contains(id.uuidString), last != total, unreadCounts[id] != total else { return }
+        unreadCounts[id] = total
+        refreshUnread()
+    }
+
+    /// Clears a view's count once it has settled on a sign-in page. Passing through one on
+    /// the way back in, as Google does, says nothing.
+    func checkSignIn(_ tab: Tab) {
+        let away: Set<String> = ["accounts.google.com", "auth.hostinger.com", "www.facebook.com", "m.facebook.com"]
+        guard tab.service == .mail || tab.service.standalone, let host = tab.url?.host, away.contains(host) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self, weak tab] in
+            guard let self, let tab, tab.url?.host == host, !tab.isLoading, self.tabs.values.contains(where: { $0 === tab }) else { return }
+            tab.counted = nil
+            self.setCount(0, for: tab)
         }
     }
 
@@ -1936,7 +2013,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             let s = view.service
             if let answered { return answered(burstSeen[k].map(String.init) ?? "") }
             self.close(view, key: k)
-            guard let seen = self.burstSeen.removeValue(forKey: k) else { return }
+            defer { burstIfDue() }  // the rest needn't wait a minute each, as after a launch
+            guard let seen = self.burstSeen.removeValue(forKey: k) else {
+                // Nothing could be read: once, look again in a minute rather than a full wait.
+                if missed.insert(k).inserted { lastBurst[k] = Date().addingTimeInterval(60 - (pageCheckInterval(locked: false) ?? 60)) }
+                return
+            }
+            missed.remove(k)
             let before = s == .mail ? self.unreadCounts[p.id] : self.textCounts[k]
             if s == .mail { self.unreadCounts[p.id] = seen } else { self.textCounts[k] = seen }
             self.refreshUnread()
@@ -1954,9 +2037,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let k = "\(tab.profileID.uuidString)/\(tab.service.rawValue)"
         let n = max(0, min(n, maxUnread))
         if bursting.contains(k) || early.contains(k) { burstSeen[k] = n; return }
+        // An inbox repeating itself is not news; the feed may have moved the count on since.
+        if tab.service == .mail, tab.provider == .google {
+            if tab.counted == n { return }
+            // Compared while both are fresh, rather than at the next minute.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak tab] in
+                guard let self, let tab, tab.counted == n, let p = self.profiles.first(where: { $0.id == tab.profileID }),
+                      self.tabs[self.key(p, .mail)] === tab else { return }
+                self.askCount(tab)  // which feed first, in case the inbox's layout has changed
+                self.checkFeed(p)
+            }
+        }
+        tab.counted = n
         let before = tab.service == .mail ? unreadCounts[tab.profileID] : textCounts[k]
         if tab.service == .mail { unreadCounts[tab.profileID] = n } else { textCounts[k] = n }
-        refreshUnread()
+        if before != n { refreshUnread() }
         // Messenger keeps its title count current while it is out of sight, but the page
         // behind it can stop updating, so a new message is counted yet missing until you
         // reload. A count that rises while you aren't looking reloads it for you. Counts
@@ -2004,15 +2099,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func checkFeed(_ p: Profile) {
         guard backgroundCheck, p.kind == .google, opened.contains(p.id.uuidString),
               !signedOut.contains(p.id), !feedUnsupported.contains(p.id) else { return }
-        // An open page keeps its own count. Only the Dock menu's list is brought up to date.
+        // An open page counts for itself, but may lag behind; the Dock menu's list never may.
         guard !pageReportsMail(p) else {
             if answered == nil {
-                fetchGmailFeed(p.id, whole: wholeInboxFeed.contains(p.id.uuidString)) { status, xml in
-                    let entries = status == 200 ? parseFeed(xml)?.entries : (300..<400).contains(status) || status == 401 ? [] : nil
+                let whole = wholeInboxFeed.contains(p.id.uuidString)
+                fetchGmailFeed(p.id, whole: whole) { status, xml in
+                    let feed = status == 200 ? parseFeed(xml) : nil
+                    let entries = status == 200 ? feed?.entries : (300..<400).contains(status) || status == 401 ? [] : nil
                     DispatchQueue.main.async {
                         guard let entries, self.backgroundCheck,
                               self.profiles.contains(where: { $0.id == p.id && $0.kind == .google }) else { return }
                         UnreadList.set(entries, for: p.id.uuidString)
+                        if let feed, whole == self.wholeInboxFeed.contains(p.id.uuidString), let tab = self.tabs[self.key(p, .mail)] {
+                            self.compareFeed(p.id, feed.count, with: tab)
+                        }
                     }
                 }
             }
@@ -2103,24 +2203,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         feedStrikes[id] = nil
         UnreadList.set(entries, for: id.uuidString)
-        // Settle which feed agrees with the count the inbox page last showed.
-        if let check = calibrating[id] {
-            let switchFeed = {
-                self.wholeInboxFeed.formSymmetricDifference([id.uuidString])
-                UserDefaults.standard.set(Array(self.wholeInboxFeed), forKey: "wholeInboxFeed")
-                self.feedSeen[id] = nil
-            }
-            if count == check.target {
-                calibrating[id] = nil
-            } else if let first = check.first {
-                calibrating[id] = nil
-                if abs(first - check.target) < abs(count - check.target) { switchFeed(); return }
-            } else {
-                calibrating[id] = (check.target, count)
-                switchFeed()
-                return
-            }
-        }
         let displayed = min(count, maxUnread)
         if unreadCounts[id] != displayed {
             unreadCounts[id] = displayed
@@ -2212,7 +2294,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             feedRetries.removeAll()
             for view in Array(feedViews.values) { endFeed(view) }
             for k in bursting { if let t = tabs[k] { close(t, key: k) } }
-            for p in profiles { UnreadList.set([], for: p.id.uuidString) }  // nothing would keep it current
+            for p in profiles {  // nothing would keep these current
+                UnreadList.set([], for: p.id.uuidString)
+                for s in [Service.mail] + p.chats where tabs[key(p, s)] == nil { forgetCount(p.id, s) }
+            }
         }
         if memory == .none { if backgroundCheck { try? checkAgent.register() } else { try? checkAgent.unregister() } }
         refreshProfileUI()
@@ -2263,9 +2348,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         tabs.removeValue(forKey: k)
         bursting.remove(k)
         lastBurst[k] = Date()  // the next check waits a full interval from now
-        if tab.service == .mail, tab.provider == .google, let seen = titleCounts.removeValue(forKey: tab.profileID) {
-            calibrating[tab.profileID] = (seen, nil)
-        }
+        if tab.service == .mail { feedBeside[tab.profileID] = nil }
+        if !backgroundCheck, answered == nil { forgetCount(tab.profileID, tab.service) }  // no one would keep it current
+    }
+
+    func forgetCount(_ id: UUID, _ s: Service) {
+        if s == .mail { unreadCounts[id] = nil } else { textCounts["\(id.uuidString)/\(s.rawValue)"] = nil }
+        refreshUnread()
     }
 
     /// Closes a profile's views (its sign-in stays stored).
@@ -2288,6 +2377,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         try? FileManager.default.removeItem(at: avatarFolder.appendingPathComponent(p.id.uuidString))
         unreadCounts[p.id] = nil
         for chat in [Service.messages, .messenger] { textCounts[key(p, chat)] = nil }
+        useFeed(whole: false, for: p.id)
+        trustedFeeds.remove(p.id.uuidString)
+        for s in [Service.mail] + p.chats { missed.remove(key(p, s)) }
         feedSeen[p.id] = nil
         feedRetries[p.id] = nil
         feedUnsupported.remove(p.id)
@@ -2484,15 +2576,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return
         }
         if type == "texts" {
-            if message.frameInfo.isMainFrame, tab.service == .messages, origin.host == Service.messages.host,
+            if message.frameInfo.isMainFrame, tab.service.standalone, origin.host == tab.service.host,
                let count = body["count"] as? Int {
+                tab.labelled = true
                 setCount(count, for: tab)
             }
             return
         }
         if type == "unread" {
-            if message.frameInfo.isMainFrame, tab.service == .mail, tab.provider == .google,
-               origin.host == Provider.google.host(.mail), let count = body["count"] as? Int {
+            if message.frameInfo.isMainFrame, tab.service == .mail,
+               origin.host == tab.provider.host(.mail), let count = body["count"] as? Int {
+                tab.labelled = true
                 setCount(count, for: tab)
             }
             return

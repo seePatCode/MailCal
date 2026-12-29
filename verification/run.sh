@@ -17,12 +17,25 @@ app=$!  # built alongside the tests; a failure is caught by the wait below
 mv "$work/main.swift" "$work/source.swift"
 grep -qx 'let app = NSApplication.shared' "$work/source.swift"
 sed '/^let app = NSApplication.shared$/,$d' "$work/source.swift" > "$work/main.swift"
+mkdir "$work/b"
+cat "$work/main.swift" verification/BadgeCases.swift > "$work/b/main.swift"
 cat verification/Views.swift >> "$work/main.swift"
-swiftc -warnings-as-errors -o "$work/views" "$work/Shared.swift" "$work/DockMenu.swift" "$work/Frames.swift" "$work/Preview.swift" "$work/main.swift"
+shared="$work/Shared.swift $work/DockMenu.swift $work/Frames.swift $work/Preview.swift"
+swiftc -warnings-as-errors -o "$work/badges" $shared "$work/b/main.swift" &
+badges=$!
+swiftc -warnings-as-errors -o "$work/views" $shared "$work/main.swift"
+wait "$badges"
 wait "$app"  # nothing else is running while the timed trials do
 for trial in 1 2 3; do
     echo "Trial $trial/3"
     "$work/views"
 done
+# These wait on pages rather than measure time, so their trials can share the clock.
+trials=
+for trial in 1 2 3; do "$work/badges" > "$work/badges-$trial" 2>&1 & trials="$trials $!"; done
+failed=0
+for trial in $trials; do wait "$trial" || failed=1; done
+cat "$work"/badges-[123]
+[ "$failed" = 0 ]
 cmp main.swift "$work/source.swift"
 echo 'PASS build, signature and all three trials'

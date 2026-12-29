@@ -543,10 +543,10 @@ for n in 0..<jar.count { _ = parseCookieFile(Data(jar.prefix(n))) }
 for n in 0..<jar.count { for value in [UInt8(0), 127, 255] { var bad = jar; bad[n] = value; _ = parseCookieFile(Data(bad)) } }
 // Messages is asked for its count directly: its own timer may not run while unseen.
 func item(_ unread: Bool) -> String { "<mws-conversation-list-item><a data-e2e-is-unread=\"\(unread)\"></a></mws-conversation-list-item>" }
-leanView("texts", 5, item(true) + item(false) + item(true), .messages)
+leanView("texts", 5, item(true) + item(false) + item(true), .messages, baseURL: URL(string: "https://messages.google.com/web/conversations"))
 let texter = lean.profiles.last!, textsTab = lean.tabs[lean.key(texter, .messages)]!
 while textsTab.isLoading { spin(0.05) }
-lean.askTexts(textsTab)
+lean.askCount(textsTab)
 spin(0.5)
 expect(lean.textCounts[lean.key(texter, .messages)] == 2, "Messages count not read from an unseen page")
 print("PASS low-memory modes")

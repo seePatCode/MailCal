@@ -297,13 +297,14 @@ extension AppDelegate {
     func headStart(_ p: Profile, _ s: Service) {
         let k = key(p, s)
         guard tabs[k] == nil, early.isEmpty, !shortOfMemory, freeMemory() > 15, opened.contains(p.id.uuidString) else { return }
-        let seen = feedSeen[p.id]
+        let seen = feedSeen[p.id], checked = lastBurst[k]
         early.insert(k)
         let view = tab(p, s)
         DispatchQueue.main.asyncAfter(deadline: .now() + headStartLimit) { [weak self, weak view] in
             guard let self, self.early.remove(k) != nil, let view, self.tabs[k] === view else { return }
             self.burstSeen[k] = nil
             self.close(view, key: k)
+            self.lastBurst[k] = checked  // a glance that was dropped is not a check
             if s == .mail { self.feedSeen[p.id] = self.feedSeen[p.id] ?? seen }
         }
     }

@@ -77,10 +77,19 @@ func check() {
                      several ? a.name : nil, sound: state.sound)
         }
     }
-    guard let key = pageCheckInterval().flatMap({ state.dueBurst(at: now, every: $0) }) else { return }
+    guard let every = pageCheckInterval(), let key = state.dueBurst(at: now, every: every) else { return }
     state.lastBurst[key] = now
     state.save()
-    guard let n = askWebKit(["--count", key], limit: 60).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else { return }
+    guard let n = askWebKit(["--count", key], limit: 60).flatMap({ Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) else {
+        // Nothing could be read: once, look again in a minute rather than a full wait.
+        if state.missed?.contains(key) != true {
+            state.missed = (state.missed ?? []).union([key])
+            state.lastBurst[key] = now.addingTimeInterval(60 - every)
+            state.save()
+        }
+        return
+    }
+    state.missed?.remove(key)
     let before = state.counts[key]
     state.counts[key] = max(0, min(n, 99_999))
     report()

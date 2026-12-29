@@ -32,6 +32,7 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | Dock menu | None | Up to five entries per profile, hidden profiles left out, each opening its own message |
 | Every page ready | Closed by age | Kept at any age, closed under memory pressure |
 | Chat checks | Every 5 minutes | Every 5 minutes in use, 15 when away, none while locked |
+| Badges | Titles and a lagging page could give wrong counts | Every case in the [badge plan](BADGES.md) matches, in all three trials |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence

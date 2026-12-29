@@ -221,6 +221,7 @@ struct Handoff: Codable {
     var unsupported: Set<String> = []
     var signedOut: Set<String> = []
     var lastBurst: [String: Date] = [:]
+    var missed: Set<String>?                 // views whose last check read nothing
 
     var badge: Int {
         accounts.reduce(0) { sum, a in
