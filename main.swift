@@ -67,6 +67,7 @@ final class Tab: WKWebView {
     var checkingIdle = false
     var revealed = false  // has painted something worth showing
     var failure: String?  // why the last load failed, if it did
+    var failureCode = 0
     var loadedAt = Date()  // when this page was last loaded or reloaded
     var ready = false  // its main list has been on screen
     var counted: Int?  // the last count this page itself gave
@@ -184,6 +185,7 @@ final class HoverButton: NSButton {
 
 extension NSToolbarItem.Identifier {
     static let navigation = NSToolbarItem.Identifier("navigation")
+    static let heading = NSToolbarItem.Identifier("heading")
     static let reload = NSToolbarItem.Identifier("reload")
 }
 
@@ -512,7 +514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let loadingMark = LoadingMark()
     let statusLabel = NSTextField(labelWithString: "")
     let retryButton = NSButton(title: "Try Again", target: nil, action: nil)
-    let progressBar = NSView()
+    let progressBar = LoadingLine()
+    let statusIcon = NSImageView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let statusDetail = NSTextField(wrappingLabelWithString: "")
     let divider = NSView()
     let railTint = NSView()       // a deeper shade of the same over the sidebar
     var navigation: NSToolbarItemGroup?
@@ -520,7 +525,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let selectionCard = NSView()  // slides between profiles in the sidebar
     let findBar = NSView()
     let findGlass = NSVisualEffectView()
-    let railScroll = NSScrollView()  // lets the sidebar scroll when there are many profiles
+    let hoverCard = NSView()      // lights the entry under the pointer
+    var hoverPoint: NSPoint?
+    var railRows: [(frame: NSRect, selected: Bool, icons: [HoverButton])] = []
+    var shownBadges: [String: Int] = [:]  // counts last drawn, by view key
+    var shownSelection = ""
+    let railScroll = RailScroll()  // lets the sidebar scroll when there are many profiles
 
     var unreadCounts: [UUID: Int] = [:]
     var textCounts: [String: Int] = [:]       // unread conversations per chat view, by view key
@@ -768,6 +778,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.toolbar = toolbar
         window.toolbarStyle = .unifiedCompact
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden  // drawn in the toolbar instead
+        for change in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: change, object: window, queue: .main) { [weak self] _ in self?.updateTitle() }
+        }
         window.titlebarSeparatorStyle = .none
 
         let root = NSView()
@@ -797,13 +811,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         // Shown behind a page until it has something to display, or if it fails to load.
         statusLabel.alignment = .center
+        statusLabel.lineBreakMode = .byTruncatingTail
         retryButton.bezelStyle = .rounded
         retryButton.target = self
         retryButton.action = #selector(retry)
         placeholder.orientation = .vertical
         placeholder.alignment = .centerX
         placeholder.spacing = 12
-        [loadingMark, statusLabel, retryButton].forEach(placeholder.addArrangedSubview)
+        retryButton.controlSize = .large
+        retryButton.bezelColor = .controlAccentColor
+        statusIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 34, weight: .light)
+        statusIcon.contentTintColor = .tertiaryLabelColor
+        statusDetail.alignment = .center
+        statusDetail.isSelectable = false
+        statusDetail.font = .systemFont(ofSize: 13)
+        statusDetail.textColor = .secondaryLabelColor
+        statusDetail.preferredMaxLayoutWidth = 320
+        [statusIcon, loadingMark, statusLabel, statusDetail, retryButton].forEach(placeholder.addArrangedSubview)
+        placeholder.setCustomSpacing(14, after: statusIcon)
+        placeholder.setCustomSpacing(5, after: statusLabel)
+        placeholder.setCustomSpacing(18, after: statusDetail)
         placeholder.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(placeholder)
 
@@ -895,9 +922,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         findBar.isHidden = true
         findBar.autoresizingMask = [.minXMargin, .minYMargin]
 
-        selectionCard.wantsLayer = true
-        selectionCard.layer?.cornerRadius = 12
-        selectionCard.layer?.cornerCurve = .continuous
+        for card in [selectionCard, hoverCard] {
+            card.wantsLayer = true
+            card.layer?.cornerRadius = 12
+            card.layer?.cornerCurve = .continuous
+        }
+        hoverCard.alphaValue = 0
     }
 
     func item(_ title: String, _ action: Selector?, _ key: String = "",
@@ -1009,18 +1039,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let color = colors[index % colors.count]
         let letter = String(p.name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
         return circled { rect in
-            color.setFill()
-            rect.fill()
+            let light = color.blended(withFraction: 0.28, of: .white) ?? color, deep = color.blended(withFraction: 0.14, of: .black) ?? color
+            NSGradient(starting: deep, ending: light)?.draw(in: rect, angle: 90)
+            let plain = NSFont.systemFont(ofSize: 38, weight: .semibold)
             let text = NSAttributedString(string: letter, attributes: [
-                .font: NSFont.systemFont(ofSize: 38, weight: .semibold), .foregroundColor: NSColor.white])
+                .font: plain.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 38) } ?? plain,
+                .foregroundColor: NSColor.white])
             let size = text.size()
             text.draw(at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
         }
     }
 
     func rebuildSidebar() {
-        rail.subviews.filter { $0 !== selectionCard }.forEach { $0.removeFromSuperview() }
-        if selectionCard.superview == nil { rail.addSubview(selectionCard) }
+        rail.subviews.filter { $0 !== selectionCard && $0 !== hoverCard }.forEach { $0.removeFromSuperview() }
+        for card in [hoverCard, selectionCard] where card.superview == nil { rail.addSubview(card) }
+        railRows = []
+        // The picture you have just picked settles into place.
+        let picked = key(profiles[current], service.standalone ? service : .mail)
+        let justPicked = !shownSelection.isEmpty && shownSelection != picked && window.isVisible
+        shownSelection = picked
         let w = sidebarWidth
         // Start below the traffic lights, which sit over the top of the sidebar.
         let chrome = (window.contentView?.bounds.height ?? 0) - window.contentLayoutRect.height
@@ -1029,20 +1066,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
             for (i, p) in profiles.enumerated() {
                 let selected = i == current && !service.standalone
-                if selected {
-                    // One persistent card that glides to the selected profile.
-                    let target = NSRect(x: 6, y: y, width: w - 12, height: 100)
-                    selectionCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-                    if selectionCard.frame.isEmpty {
-                        selectionCard.frame = target
-                    } else if selectionCard.frame != target {
-                        NSAnimationContext.runAnimationGroup { context in
-                            context.duration = 0.22
-                            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                            selectionCard.animator().frame = target
-                        }
-                    }
-                }
+                let place = NSRect(x: 6, y: y, width: w - 12, height: 100)
+                if selected { glideSelection(to: place) }
 
                 let avatar = AvatarButton(image: avatarImage(p, index: i), target: self, action: #selector(pickProfileButton(_:)))
                 avatar.tag = i
@@ -1057,32 +1082,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 avatar.layer?.borderColor = NSColor.separatorColor.cgColor
                 rail.addSubview(avatar)
 
-                let name = NSTextField(labelWithString: p.name)
-                name.font = .systemFont(ofSize: 10, weight: selected ? .semibold : .medium)
-                name.textColor = selected ? .labelColor : .secondaryLabelColor
-                name.alignment = .center
-                name.lineBreakMode = .byTruncatingTail
-                name.allowsDefaultTighteningForTruncation = true
-                name.frame = NSRect(x: 3, y: y + 50, width: w - 6, height: 14)
+                if selected, justPicked { spring(avatar, from: 0.88) }
+
+                let name = nameLabel(p.name, selected: selected, frame: NSRect(x: 3, y: y + 50, width: w - 6, height: 14))
                 name.toolTip = p.name
                 rail.addSubview(name)
+                addBadge(unread(p), over: avatar, key: key(p, .mail))
 
-                let count = unread(p)
-                if count > 0 {
-                    let badge = NSTextField(labelWithString: count > 999 ? "999+" : "\(count)")
-                    badge.font = .systemFont(ofSize: 9.5, weight: .bold)
-                    badge.textColor = .white
-                    badge.alignment = .center
-                    badge.wantsLayer = true
-                    badge.layer?.backgroundColor = NSColor.systemRed.cgColor
-                    badge.layer?.cornerRadius = 7.5
-                    badge.layer?.masksToBounds = true
-                    let width = max(15, badge.intrinsicContentSize.width + 5)
-                    badge.frame = NSRect(x: (w + 36) / 2 + 10 - width, y: y + 4, width: width, height: 15)
-                    badge.toolTip = "\(count) unread"
-                    rail.addSubview(badge)
-                }
-
+                var icons: [HoverButton] = []
                 let bw: CGFloat = 28, gap: CGFloat = 4, left = (w - 60) / 2
                 for (n, s) in [Service.mail, .calendar].enumerated() {
                     guard let image = NSImage(systemSymbolName: s.symbol, accessibilityDescription: s.label) else { continue }
@@ -1093,7 +1100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     button.isBordered = false
                     button.isOn = on
                     button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-                    button.contentTintColor = on ? .labelColor : .labelColor.withAlphaComponent(0.6)
+                    button.contentTintColor = .labelColor  // the rest are quietened below
                     button.frame = NSRect(x: left + CGFloat(n) * (bw + gap), y: y + 69, width: bw, height: 24)
                     button.toolTip = "\(p.name) — \(s.label)"
                     button.wantsLayer = true
@@ -1101,7 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     button.layer?.cornerCurve = .continuous
                     button.layer?.backgroundColor = on ? NSColor.labelColor.withAlphaComponent(0.14).cgColor : nil
                     rail.addSubview(button)
+                    icons.append(button)
                 }
+                railRows.append((place, selected, icons))
                 y += 106
             }
             // Text messages get an entry of their own, with their own count.
@@ -1116,19 +1125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             for (i, p, chat) in chatting {
                 let selected = i == current && service == chat
                 let shared = chatting.filter { $0.2 == chat }.count > 1
-                if selected {
-                    let target = NSRect(x: 6, y: y, width: w - 12, height: 70)
-                    selectionCard.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-                    if selectionCard.frame.isEmpty {
-                        selectionCard.frame = target
-                    } else if selectionCard.frame != target {
-                        NSAnimationContext.runAnimationGroup { context in
-                            context.duration = 0.22
-                            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                            selectionCard.animator().frame = target
-                        }
-                    }
-                }
+                let place = NSRect(x: 6, y: y, width: w - 12, height: 70)
+                if selected { glideSelection(to: place) }
+                railRows.append((place, selected, []))
                 let title = shared ? "\(p.name) — \(chat.label)" : chat.label
                 if let image = chatIcons[chat] ?? NSImage(systemSymbolName: chat.symbol, accessibilityDescription: title) {
                     let bubble = NSButton(image: image, target: self, action: #selector(pickTab(_:)))
@@ -1145,31 +1144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     bubble.layer?.backgroundColor = chatIcons[chat] != nil ? nil
                         : (chat == .messages ? NSColor.systemGreen : NSColor.systemBlue).cgColor
                     rail.addSubview(bubble)
+                    addBadge(textCounts[key(p, chat)] ?? 0, over: bubble, key: key(p, chat))
+                    if selected, justPicked { spring(bubble, from: 0.88) }
                 }
-                let name = NSTextField(labelWithString: shared ? p.name : chat.label)
-                name.font = .systemFont(ofSize: 10, weight: selected ? .semibold : .medium)
-                name.textColor = selected ? .labelColor : .secondaryLabelColor
-                name.alignment = .center
-                name.lineBreakMode = .byTruncatingTail
-                name.allowsDefaultTighteningForTruncation = true
-                name.frame = NSRect(x: 3, y: y + 50, width: w - 6, height: 14)
+                let name = nameLabel(shared ? p.name : chat.label, selected: selected, frame: NSRect(x: 3, y: y + 50, width: w - 6, height: 14))
                 name.toolTip = title
                 rail.addSubview(name)
-                let count = textCounts[key(p, chat)] ?? 0
-                if count > 0 {
-                    let badge = NSTextField(labelWithString: count > 999 ? "999+" : "\(count)")
-                    badge.font = .systemFont(ofSize: 9.5, weight: .bold)
-                    badge.textColor = .white
-                    badge.alignment = .center
-                    badge.wantsLayer = true
-                    badge.layer?.backgroundColor = NSColor.systemRed.cgColor
-                    badge.layer?.cornerRadius = 7.5
-                    badge.layer?.masksToBounds = true
-                    let width = max(15, badge.intrinsicContentSize.width + 5)
-                    badge.frame = NSRect(x: (w + 36) / 2 + 10 - width, y: y + 4, width: width, height: 15)
-                    badge.toolTip = "\(count) unread"
-                    rail.addSubview(badge)
-                }
                 y += 76
             }
             if let plus = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Profile") {
@@ -1186,6 +1166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         // Tall enough to scroll when there are more profiles than fit in the window.
         rail.frame = NSRect(x: 0, y: 0, width: w, height: max(y + 44, railScroll.contentSize.height))
+        railScroll.topRoom = max(chrome, 28)
+        railScroll.updateFade()
+        hoverRow(at: hoverPoint)
     }
 
     /// The right-click menu for the profile drawn at a point in the sidebar.
@@ -1482,9 +1465,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func updateTitle() {
         guard profiles.indices.contains(current) else { return }
         let p = profiles[current]
-        var title = "\(p.name) — \(service.label)"
-        if let host = currentTab?.url?.host?.lowercased(), currentTab?.hosts.contains(host) == false { title += " — on \(host)" }
-        window.title = title
+        var view = service.label
+        if let host = currentTab?.url?.host?.lowercased(), currentTab?.hosts.contains(host) == false { view += " — on \(host)" }
+        window.title = "\(p.name) — \(view)"  // for the Window menu and Mission Control
+        drawTitle(p.name, view)
     }
 
     // MARK: Loading state
@@ -1543,7 +1527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func refreshLayerColors() {
         window.effectiveAppearance.performAsCurrentDrawingAppearance {
             container.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-            progressBar.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            progressBar.colour(.controlAccentColor)
             findGlass.layer?.borderColor = NSColor.separatorColor.cgColor
         }
         sidebar.effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -1564,22 +1548,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         let profile = profiles[current]
         placeholder.isHidden = false
-        retryButton.isHidden = tab.failure == nil
+        for view in [retryButton, statusIcon, statusDetail] { view.isHidden = tab.failure == nil }
         if let failure = tab.failure {
             loadingMark.stop()
-            statusLabel.font = .systemFont(ofSize: 13)
-            statusLabel.textColor = .secondaryLabelColor
-            statusLabel.maximumNumberOfLines = 3
-            statusLabel.lineBreakMode = .byWordWrapping
-            statusLabel.stringValue = "Couldn't load \(service.label) for \(profile.name).\n\(failure)"
+            statusLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+            describeFailure(failure, code: tab.failureCode)
             statusLabel.setAccessibilityLabel(nil)
         } else {
             loadingMark.show(avatarImage(profile, index: current), service: service,
                              reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             statusLabel.font = .systemFont(ofSize: 14, weight: .medium)
-            statusLabel.textColor = .labelColor
-            statusLabel.maximumNumberOfLines = 1
-            statusLabel.lineBreakMode = .byTruncatingTail
             statusLabel.stringValue = profile.name
             statusLabel.setAccessibilityLabel("Opening \(service.label) for \(profile.name)")
         }
@@ -1671,6 +1649,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return close(tab, key: k)
         }
         tab.failure = e.localizedDescription
+        tab.failureCode = e.code
         tab.alphaValue = 0
         if tab === currentTab {
             dropFrame(animated: false)
@@ -1690,15 +1669,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     // MARK: Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.navigation, .flexibleSpace, .reload]
+        [.navigation, .heading, .flexibleSpace, .reload]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.navigation, .flexibleSpace, .reload]
+        [.navigation, .heading, .flexibleSpace, .reload]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if identifier == .heading {
+            let heading = NSToolbarItem(itemIdentifier: identifier)
+            titleLabel.lineBreakMode = .byTruncatingTail
+            heading.view = titleLabel
+            heading.isBordered = false
+            heading.visibilityPriority = .high  // it names the site when a page has left your mail
+            return heading
+        }
         if identifier == .navigation {
             let images = ["chevron.left", "chevron.right"].compactMap {
                 NSImage(systemSymbolName: $0, accessibilityDescription: nil)

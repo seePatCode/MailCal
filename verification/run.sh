@@ -20,7 +20,7 @@ sed '/^let app = NSApplication.shared$/,$d' "$work/source.swift" > "$work/main.s
 mkdir "$work/b"
 cat "$work/main.swift" verification/BadgeCases.swift > "$work/b/main.swift"
 cat verification/Views.swift >> "$work/main.swift"
-shared="$work/Shared.swift $work/DockMenu.swift $work/Frames.swift $work/Preview.swift"
+shared="$work/Shared.swift $work/DockMenu.swift $work/Frames.swift $work/Preview.swift $work/Looks.swift"
 swiftc -warnings-as-errors -o "$work/badges" $shared "$work/b/main.swift" &
 badges=$!
 swiftc -warnings-as-errors -o "$work/views" $shared "$work/main.swift"
@@ -32,10 +32,15 @@ for trial in 1 2 3; do
 done
 # These wait on pages rather than measure time, so their trials can share the clock.
 trials=
-for trial in 1 2 3; do "$work/badges" > "$work/badges-$trial" 2>&1 & trials="$trials $!"; done
+# Saved settings go by program name, so each trial gets a name of its own.
+for trial in 1 2 3; do
+    cp "$work/badges" "$work/mailcal-trial-$trial"
+    "$work/mailcal-trial-$trial" > "$work/badges-$trial" 2>&1 & trials="$trials $!"
+done
 failed=0
 for trial in $trials; do wait "$trial" || failed=1; done
 cat "$work"/badges-[123]
+for trial in 1 2 3; do defaults delete "mailcal-trial-$trial" 2>/dev/null || true; done
 [ "$failed" = 0 ]
 cmp main.swift "$work/source.swift"
 echo 'PASS build, signature and all three trials'

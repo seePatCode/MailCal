@@ -282,6 +282,7 @@ extension AppDelegate {
     /// The pointer moved over the sidebar, or left it (nil). Resting on a button for a moment
     /// starts loading its view.
     func pointer(at point: NSPoint?) {
+        hoverRow(at: point)
         let aim = point.flatMap(target).map { key(profiles[$0.0], $0.1) }
         guard aim != aimedAt else { return }
         aimedAt = aim

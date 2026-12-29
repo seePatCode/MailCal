@@ -125,5 +125,77 @@ badges.backgroundCheck = true
 for (k, t) in badges.tabs { badges.close(t, key: k) }
 expect(wrong.isEmpty, "badge mismatches:\n  " + wrong.joined(separator: "\n  "))
 print("PASS badges")
+
+// The app's own look: what each state must show, and when nothing may move.
+let looks = AppDelegate()
+looks.store = { _ in .nonPersistent() }
+looks.profiles = [Profile(id: UUID(), name: "Alex", messenger: true), Profile(id: UUID(), name: "northwindtrading.co"), Profile(id: UUID(), name: "Studio")]
+looks.unreadCounts = [looks.profiles[0].id: 2]
+looks.buildWindow()
+looks.window.setFrameAutosaveName("")
+looks.window.setFrame(NSRect(x: 0, y: 0, width: 800, height: 900), display: false)
+looks.window.alphaValue = 0
+looks.window.orderBack(nil)
+stillness = { false }
+func pictures() -> [NSButton] { looks.rail.subviews.compactMap { $0 as? NSButton }.filter { $0.frame.width == 36 } }
+func label(_ text: String) -> NSTextField { looks.rail.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == text }! }
+looks.rebuildSidebar()
+expect(pictures()[0].layer?.mask != nil && pictures()[1].layer?.mask == nil, "only a picture with a badge makes room for one")
+expect(label("northwindtrading.co").font != label("Studio").font && label("Alex").font?.pointSize == 10, "only a long name is set narrower")
+let usual = nameLabel("mode.coach", selected: false, frame: label("Alex").frame), wide = nameLabel("bluebirdcafe.co", selected: false, frame: label("Alex").frame)
+for name in [usual, wide] { expect(name.intrinsicContentSize.width <= name.frame.width, "\(name.stringValue) was cut short") }
+expect(usual.font == label("Studio").font, "a name that fits was narrowed")
+expect(label("northwindtrading.co").toolTip == "northwindtrading.co", "a shortened name must still be readable")
+expect(label("2").layer?.animation(forKey: "spring") == nil, "a badge moved without news")
+func after(_ count: Int) -> Bool {
+    looks.unreadCounts[looks.profiles[0].id] = count
+    looks.rebuildSidebar()
+    return label("\(count)").layer?.animation(forKey: "spring") != nil
+}
+expect(after(3), "a new message did not show")
+expect(!after(1), "reading a message made its badge jump")
+looks.current = 2
+looks.rebuildSidebar()
+expect(pictures()[2].layer?.animation(forKey: "spring") != nil, "the picked picture did not settle")
+looks.rebuildSidebar()
+expect(pictures()[2].layer?.animation(forKey: "spring") == nil, "it moved again on a redraw")
+stillness = { true }
+looks.current = 0
+expect(!after(9) && pictures()[0].layer?.animation(forKey: "spring") == nil && looks.selectionCard.frame == looks.railRows[0].frame, "Reduce Motion ignored")
+func strength(_ row: Int) -> CGFloat { looks.railRows[row].icons[1].contentTintColor!.alphaComponent }
+let resting = strength(1)
+looks.hoverRow(at: NSPoint(x: 36, y: looks.railRows[1].frame.midY))
+expect(looks.hoverCard.alphaValue == 1 && looks.hoverCard.frame == looks.railRows[1].frame && strength(1) > resting, "entry under the pointer not lit")
+looks.rebuildSidebar()
+expect(looks.hoverCard.alphaValue == 1 && strength(1) > resting, "a new count put the light out")
+looks.hoverRow(at: NSPoint(x: 36, y: looks.railRows[0].frame.midY))
+expect(looks.hoverCard.alphaValue == 0, "the selected entry was lit twice")
+looks.hoverRow(at: nil)
+expect(strength(1) == resting, "icons stayed bright")
+looks.window.setContentSize(NSSize(width: 800, height: 460))
+looks.window.contentView?.layoutSubtreeIfNeeded()
+looks.rebuildSidebar()
+expect(!looks.railScroll.fadesTop && looks.railScroll.fadesBottom && looks.railScroll.layer?.mask != nil, "a cut-off sidebar has hard edges")
+looks.window.setContentSize(NSSize(width: 800, height: 900))
+looks.window.contentView?.layoutSubtreeIfNeeded()
+looks.rebuildSidebar()
+expect(looks.railScroll.layer?.mask == nil, "a sidebar that fits was faded")
+let broken = looks.tab(looks.profiles[0], .mail)
+broken.stopLoading()
+looks.loadFailed(broken, URLError(.notConnectedToInternet))
+expect(looks.statusLabel.stringValue == "You’re Offline" && !looks.statusDetail.isHidden && !looks.statusIcon.isHidden, "offline page")
+looks.loadFailed(broken, URLError(.cannotFindHost))
+expect(looks.statusLabel.stringValue == "Couldn’t Open Mail" && looks.statusDetail.stringValue == "MailCal can’t reach Mail right now.", "failure page")
+looks.loadFailed(broken, URLError(.serverCertificateUntrusted, userInfo: [NSLocalizedDescriptionKey: "The certificate is invalid."]))
+expect(looks.statusDetail.stringValue == "The certificate is invalid.", "a security failure must say so")
+broken.failure = nil
+looks.updatePlaceholder()
+expect(looks.statusDetail.isHidden && looks.statusIcon.isHidden && looks.retryButton.isHidden, "a retry kept the failure on screen")
+broken.loadHTMLString("<p>x", baseURL: URL(string: "https://login.example.com/"))
+let titled = Date().addingTimeInterval(5)
+while Date() < titled, broken.url?.host != "login.example.com" { spin(0.1) }
+looks.updateTitle()
+expect(looks.titleLabel.stringValue.hasSuffix("on login.example.com") && looks.window.title.hasSuffix("on login.example.com"), "the title must name a site that isn't your mail's")
+print("PASS looks")
 try? FileManager.default.removeItem(at: UnreadList.file)
 exit(0)
