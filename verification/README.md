@@ -34,6 +34,7 @@ Each target is a tradeoff chosen for the fixture, not a universal optimum.
 | Chat checks | Every 5 minutes | Every 5 minutes in use, 15 when away, none while locked |
 | Badges | Titles and a lagging page could give wrong counts | Every case in the [badge plan](BADGES.md) matches, in all three trials |
 | Look | Badges covered photos, icons and errors were plain | Badges cut clear of pictures; long names set narrower; pointer lights one entry; a badge moves only when its count rises, and nothing under Reduce Motion; a short sidebar fades; errors say what to do |
+| Sidebar clicks | Only the picture of a chat opened it | A real press on the picture, count, name or edge of any entry opens it from every other entry, at once, with another app in front |
 | Build | Local optimized binary compiled | Clean temporary build, valid ad hoc signature, warnings treated as errors in test build, all three trials pass |
 
 ## Iterations and evidence

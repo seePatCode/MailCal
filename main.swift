@@ -463,6 +463,8 @@ final class FlippedView: NSView {
     }
     /// Takes over presses in this view, when set.
     var pressed: ((NSEvent) -> Void)?
+    /// The first press works while another app is in front, as it does on the buttons here.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { pressed != nil }
     override func mouseDown(with event: NSEvent) {
         if let pressed { pressed(event) } else { super.mouseDown(with: event) }
     }
@@ -475,6 +477,12 @@ final class FlippedView: NSView {
     }
     override func mouseMoved(with event: NSEvent) { pointer?(convert(event.locationInWindow, from: nil)) }
     override func mouseExited(with event: NSEvent) { pointer?(nil) }
+}
+
+/// A highlight behind a sidebar entry. It never takes a press: while it slides it lies over
+/// the entry just left, which must open again at once.
+final class CardView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// A profile's picture in the sidebar. The sidebar follows its presses itself, so it can
@@ -522,12 +530,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let railTint = NSView()       // a deeper shade of the same over the sidebar
     var navigation: NSToolbarItemGroup?
     let headerTint = NSView()     // sits behind the toolbar, coloured to match the page
-    let selectionCard = NSView()  // slides between profiles in the sidebar
+    let selectionCard = CardView()  // slides between profiles in the sidebar
     let findBar = NSView()
     let findGlass = NSVisualEffectView()
-    let hoverCard = NSView()      // lights the entry under the pointer
+    let hoverCard = CardView()      // lights the entry under the pointer
     var hoverPoint: NSPoint?
-    var railRows: [(frame: NSRect, selected: Bool, icons: [HoverButton])] = []
+    var railRows: [(frame: NSRect, selected: Bool, icons: [HoverButton], chat: (Int, Service)?)] = []
     var shownBadges: [String: Int] = [:]  // counts last drawn, by view key
     var shownSelection = ""
     let railScroll = RailScroll()  // lets the sidebar scroll when there are many profiles
@@ -799,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         railScroll.automaticallyAdjustsContentInsets = false
         railScroll.documentView = rail
         rail.menuAt = { [unowned self] point in self.profileMenu(at: point) }
-        rail.pressed = { [unowned self] event in self.trackProfile(event) }
+        rail.pressed = { [unowned self] event in self.pressRail(event) }
         rail.pointer = { [unowned self] point in self.pointer(at: point) }
         railScroll.translatesAutoresizingMaskIntoConstraints = false
         railTint.wantsLayer = true
@@ -1110,7 +1118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     rail.addSubview(button)
                     icons.append(button)
                 }
-                railRows.append((place, selected, icons))
+                railRows.append((place, selected, icons, nil))
                 y += 106
             }
             // Text messages get an entry of their own, with their own count.
@@ -1127,7 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 let shared = chatting.filter { $0.2 == chat }.count > 1
                 let place = NSRect(x: 6, y: y, width: w - 12, height: 70)
                 if selected { glideSelection(to: place) }
-                railRows.append((place, selected, []))
+                railRows.append((place, selected, [], (i, chat)))
                 let title = shared ? "\(p.name) — \(chat.label)" : chat.label
                 if let image = chatIcons[chat] ?? NSImage(systemSymbolName: chat.symbol, accessibilityDescription: title) {
                     let bubble = NSButton(image: image, target: self, action: #selector(pickTab(_:)))
@@ -1201,12 +1209,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return menu
     }
 
+    /// Every press in the sidebar that isn't on a button of its own. The whole of an entry
+    /// opens it: its picture, count, name and the space between, all of which light up together.
+    func pressRail(_ event: NSEvent) {
+        let point = rail.convert(event.locationInWindow, from: nil)
+        if profileRows.contains(where: { $0.contains(point) }) { return trackProfile(event) }
+        if let chat = railRows.first(where: { $0.frame.contains(point) })?.chat { open(chat.0, chat.1) }
+    }
+
     /// Follows a press on a profile in the sidebar. A click selects the profile; a drag
     /// reorders it, moving it each time the pointer crosses into a neighbour's place.
     func trackProfile(_ event: NSEvent) {
         let start = rail.convert(event.locationInWindow, from: nil)
         guard var at = profileRows.firstIndex(where: { $0.contains(start) }), profiles.indices.contains(at) else { return }
-        var dragged = false
+        var dragged = false, moved = false
         while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]), next.type != .leftMouseUp {
             let y = rail.convert(next.locationInWindow, from: nil).y
             if !dragged {
@@ -1220,10 +1236,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             profiles.insert(profiles.remove(at: at), at: to)
             current = profiles.firstIndex { $0.id == selected } ?? current
             at = to
+            moved = true
             rebuildSidebar()
         }
-        guard dragged else { return pick(at) }
-        NSCursor.pop()
+        if dragged { NSCursor.pop() }
+        guard moved else { return pick(at) }  // a slightly unsteady click is still a click
         refreshProfileUI()
         saveState()
     }
@@ -2209,19 +2226,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: Actions
 
-    func pick(_ i: Int) {
+    /// Switches to one view of one profile. A chat belongs to a profile, so always compare
+    /// both: the same profile can still mean a different view.
+    func open(_ i: Int, _ s: Service) {
         guard profiles.indices.contains(i) else { return }
         current = i
-        if service.standalone { service = .mail }  // chats are their own entries, not a profile's view
+        service = s
         show()
     }
+    func pick(_ i: Int) { open(i, service.standalone ? .mail : service) }  // chats are their own entries, not a profile's view
     @objc func pickProfileButton(_ sender: NSButton) { pick(sender.tag) }
 
     @objc func pickTab(_ sender: NSButton) {
-        guard sender.tag / 4 < profiles.count else { return }
-        current = sender.tag / 4
-        service = Service(rawValue: sender.tag % 4) ?? .mail
-        show()
+        open(sender.tag / 4, Service(rawValue: sender.tag % 4) ?? .mail)
     }
     @objc func pickService(_ sender: NSMenuItem) {
         guard let s = Service(rawValue: sender.tag), !s.standalone || profiles[current].chats.contains(s) else { return NSSound.beep() }

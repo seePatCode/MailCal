@@ -1,5 +1,8 @@
 // Every badge against the page it stands for. Linked with production code in a separate
 // process, with synthetic pages. No sign-in, account loads or network.
+// Beside a copy of the app's Info.plist, a program counts as MailCal itself and would overwrite
+// your real profiles and settings. Never remove this.
+if let owner = Bundle.main.bundleIdentifier { print("FAIL these tests would use the settings of", owner); exit(1) }
 let app = NSApplication.shared
 UnreadList.file = FileManager.default.temporaryDirectory.appendingPathComponent("mailcal-badges-\(getpid()).json")
 func spin(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
@@ -197,5 +200,59 @@ while Date() < titled, broken.url?.host != "login.example.com" { spin(0.1) }
 looks.updateTitle()
 expect(looks.titleLabel.stringValue.hasSuffix("on login.example.com") && looks.window.title.hasSuffix("on login.example.com"), "the title must name a site that isn't your mail's")
 print("PASS looks")
+
+// Every part of a sidebar entry that lights up under the pointer must open it, in every order.
+// Real presses are sent through the window, since pressing a button directly hides dead spots.
+let presses = AppDelegate()
+presses.store = { _ in .nonPersistent() }
+presses.profiles = [Profile(id: UUID(), name: "Alex", messages: true, messenger: true), Profile(id: UUID(), name: "Studio", messages: true)]
+presses.unreadCounts = [presses.profiles[0].id: 2]
+presses.textCounts = [presses.key(presses.profiles[0], .messages): 1, presses.key(presses.profiles[0], .messenger): 1234]
+presses.buildWindow()
+presses.window.setFrameAutosaveName("")
+presses.window.setFrame(NSRect(x: 0, y: 0, width: 800, height: 900), display: false)
+presses.window.alphaValue = 0
+presses.window.orderBack(nil)
+presses.rebuildSidebar()
+func press(_ point: NSPoint, wobble: CGFloat = 0) {
+    let place = presses.rail.convert(point, to: nil)
+    func event(_ type: NSEvent.EventType, _ dy: CGFloat = 0) -> NSEvent {
+        .mouseEvent(with: type, location: NSPoint(x: place.x, y: place.y + dy), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: presses.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+    if wobble != 0 { NSApp.postEvent(event(.leftMouseDragged, wobble), atStart: false) }
+    NSApp.postEvent(event(.leftMouseUp, wobble), atStart: false)  // the release a press waits for
+    presses.window.sendEvent(event(.leftMouseDown))
+    while NSApp.nextEvent(matching: .leftMouseUp, until: nil, inMode: .default, dequeue: true) != nil {}
+}
+// In sidebar order: two profiles, then their chats.
+let entries: [(Int, Service)] = [(0, .mail), (1, .mail), (0, .messages), (0, .messenger), (1, .messages)]
+var dead: Set<String> = []
+expect(presses.railRows.count == entries.count, "sidebar entries: \(presses.railRows.count)")
+for (from, start) in entries.enumerated() {
+    for (to, goal) in entries.enumerated() where from != to {
+        let card = presses.railRows[to].frame
+        // The picture, its badge, the name, and the card's plain edge.
+        let spots = [("picture", NSPoint(x: card.midX, y: card.minY + 28)), ("badge", NSPoint(x: card.midX + 21, y: card.minY + 11)),
+                     ("name", NSPoint(x: card.midX, y: card.minY + 57)), ("edge", NSPoint(x: card.minX + 3, y: card.minY + 30))]
+        for (part, spot) in spots {
+            (presses.current, presses.service) = start
+            presses.show()
+            press(spot)
+            let title = "\(presses.profiles[goal.0].name)  \(goal.1.label)"
+            if presses.current != goal.0 || presses.service != goal.1 || presses.currentTab?.isHidden != false
+                || presses.titleLabel.stringValue.trimmingCharacters(in: .whitespaces) != title {
+                dead.insert("\(start.1.label) \(start.0) to \(goal.1.label) \(goal.0): \(part)")
+            }
+        }
+    }
+}
+(presses.current, presses.service) = entries[2]
+presses.show()
+press(NSPoint(x: presses.railRows[0].frame.midX, y: presses.railRows[0].frame.minY + 28), wobble: 6)
+if presses.service != .mail { dead.insert("Messages 0 to Mail 0: an unsteady click") }
+for (k, t) in presses.tabs { presses.close(t, key: k) }
+expect(dead.isEmpty, "presses that did not switch:\n  " + dead.sorted().joined(separator: "\n  "))
+print("PASS presses")
 try? FileManager.default.removeItem(at: UnreadList.file)
 exit(0)

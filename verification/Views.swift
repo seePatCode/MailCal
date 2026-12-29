@@ -1,4 +1,7 @@
 // Linked with production code in a separate process. No sign-in, account loads or network.
+// Beside a copy of the app's Info.plist, a program counts as MailCal itself and would overwrite
+// your real profiles and settings. Never remove this.
+if let owner = Bundle.main.bundleIdentifier { print("FAIL these tests would use the settings of", owner); exit(1) }
 let app = NSApplication.shared
 UnreadList.file = FileManager.default.temporaryDirectory.appendingPathComponent("mailcal-unread-\(getpid()).json")
 let subject = AppDelegate()
