@@ -4,7 +4,7 @@ A small native macOS app that gives webmail and its calendar their own window, w
 separate sign-ins per account. Links to anything else open in Chrome.
 
 It is a thin shell around the system's WebKit: a few Swift files, no bundled browser
-engine, and two programs of under a megabyte each. It supports Gmail with Google
+engine, and two programs that together take under 1.5 MB. It supports Gmail with Google
 Calendar, and Hostinger mail with Hostinger calendar.
 
 ![MailCal showing a Gmail inbox, with profiles, Messages and Messenger in the sidebar](screenshot.png)
@@ -26,7 +26,7 @@ Hostinger.
   Android phone. It is checked every few minutes while closed (see Memory).
 - **Facebook Messenger, likewise.** **Profiles → Show Messenger** adds an entry for
   `messenger.com`, signed in separately inside that profile, with the unread count
-  taken from the page's title. Messenger can count a new message while the page left
+  taken from the page's own list of chats. Messenger can count a new message while the page left
   open behind the scenes stops updating, so when the count rises while you aren't
   looking, and after the Mac wakes, MailCal reloads it for you, unless you have
   something typed in its message box.
@@ -92,7 +92,8 @@ site's normal desktop version. **MailCal → Memory Use** chooses what happens t
   uploads and cross-origin frames can hide unsaved work. Save important changes before
   switching. Under memory pressure even recent background views may close.
 - **Background checking doesn't keep pages loaded.** Once a minute MailCal asks Gmail's small
-  unread feed about each Gmail profile that has no full page open. After temporary failures the
+  unread feed about each Gmail profile you have opened. When the full page is open too, this
+  corrects its count if Gmail is slow to notice mail read or received elsewhere. After temporary failures the
   retry delay doubles from two minutes up to 15 minutes per account. Hostinger mail, Messages
   and Messenger have no such feed, so each is opened out of sight every five minutes, or every
   15 when nobody has touched the Mac for five, and not behind a locked screen. They go one at a
@@ -175,8 +176,9 @@ when Gmail signs out, and its pictures when a view turns out to be showing a sig
 ## Verification
 
 Run `./verification/run.sh` to build in a temporary folder and test the view
-lifecycle, Gmail counters and feed retries with local fixtures. See the
-[verification scorecard](verification/README.md) for targets and limitations.
+lifecycle, sidebar clicks, unread badges and feed retries with local fixtures. See the
+[verification scorecard](verification/README.md) for targets and limitations, and the
+[badge plan](verification/BADGES.md) for where each unread count comes from.
 
 ## Licence
 
