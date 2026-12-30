@@ -72,7 +72,7 @@ final class Tab: WKWebView {
     var ready = false  // its main list has been on screen
     var counted: Int?  // the last count this page itself gave
     var labelled = false  // its own unread counter has been read, so its title is no longer needed
-    var stale = false  // its count rose out of sight, so what it shows may be out of date
+    var stale = false  // it may be behind its badge or cut off by sleep, so it is loaded again
     /// Hosts that stay inside this view; links to anything else open in Chrome.
     var hosts: Set<String> { service == .messenger ? [Service.messenger.host] : provider.hosts }
     /// Whether a link stays in this view. Messenger also keeps Facebook's own sign-in and
@@ -227,6 +227,38 @@ function mailcalCount() {
   }
   return -1;
 }
+"""
+
+/// True when closing or reloading a page would lose nothing: no draft, edited field or playing media.
+let cleanScript = """
+(() => {
+  function clean(doc) {
+    if (!doc || !doc.body) return false;
+    for (const el of doc.querySelectorAll('textarea, input, [contenteditable]')) {
+      if (el.isContentEditable && (el.textContent.trim() || el.querySelector('img,video'))) return false;
+      if (el.tagName === 'TEXTAREA' && el.value) return false;
+      if (el.tagName !== 'INPUT' || el.type === 'hidden') continue;
+      // Gmail writes navigation state to a hidden text input on clean inboxes.
+      if (doc === document && location.origin === 'https://mail.google.com' &&
+          el.type === 'text' && el.id === 'hist_state' && el.name === 'hist_state' &&
+          !el.form && getComputedStyle(el).display === 'none') continue;
+      if (['checkbox','radio'].includes(el.type) ? el.checked !== el.defaultChecked :
+          el.value !== el.defaultValue || (el.type === 'password' && el.value)) return false;
+    }
+    for (const select of doc.querySelectorAll('select')) {
+      const options = Array.from(select.options);
+      const defaults = options.filter(o => o.defaultSelected);
+      if (!defaults.length && !select.multiple && select.size <= 1) {
+        if (select.selectedIndex > 0) return false;
+      } else if (options.some(o => o.selected !== o.defaultSelected)) return false;
+    }
+    for (const frame of doc.querySelectorAll('iframe')) {
+      if (frame.contentDocument && !clean(frame.contentDocument)) return false;
+    }
+    return Array.from(doc.querySelectorAll('video,audio')).every(v => v.paused);
+  }
+  return clean(document);
+})()
 """
 
 // Runs in every frame before the page's own scripts.
@@ -515,6 +547,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var window: NSWindow!
     let container = NSView()
     var store = { (id: UUID) in WKWebsiteDataStore(forIdentifier: id) }  // tests swap in an empty one
+    var reloadPage: (Tab) -> Void = { $0.reload() }  // tests only count these
+    /// The badge each view's last picture was taken with.
+    var framedCounts = UserDefaults.standard.dictionary(forKey: "framedCounts") as? [String: Int] ?? [:]
     let sidebar = NSVisualEffectView()
     let rail = FlippedView()
     let sidebarWidth: CGFloat = 78
@@ -662,18 +697,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             DispatchQueue.main.asyncAfter(deadline: .now() + self.idleGrace + 1) { self.trimViews() }
             DispatchQueue.main.asyncAfter(deadline: .now() + self.idleGrace + 4) { self.shrinkIfIdle() }
         }
-        // Messenger's connection doesn't survive sleep, and the page doesn't always notice.
-        // Once the network is likely back, mark its open views out of date: one out of
-        // sight reloads now, the one you're looking at when you next switch to it.
+        // A page's connection doesn't survive sleep, and the page doesn't always notice.
+        // Once the network is likely back, have the open views loaded again.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
                                                           queue: .main) { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-                guard let self else { return }
-                for t in self.tabs.values where t.service == .messenger && !self.bursting.contains("\(t.profileID.uuidString)/\(t.service.rawValue)") {
-                    t.stale = true
-                    if !self.onScreen(t) { self.refreshIfStale(t) }
-                }
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self?.afterWake() }
         }
         // Remember when you last clicked or typed, so pages can only open things in
         // Chrome or start an email as a result of something you just did.
@@ -1851,37 +1879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let last = tab.lastActive
         let url = tab.url
         let selected = tab === currentTab
-        let safe = """
-        (() => {
-          function clean(doc) {
-            if (!doc || !doc.body) return false;
-            for (const el of doc.querySelectorAll('textarea, input, [contenteditable]')) {
-              if (el.isContentEditable && (el.textContent.trim() || el.querySelector('img,video'))) return false;
-              if (el.tagName === 'TEXTAREA' && el.value) return false;
-              if (el.tagName !== 'INPUT' || el.type === 'hidden') continue;
-              // Gmail writes navigation state to a hidden text input on clean inboxes.
-              if (doc === document && location.origin === 'https://mail.google.com' &&
-                  el.type === 'text' && el.id === 'hist_state' && el.name === 'hist_state' &&
-                  !el.form && getComputedStyle(el).display === 'none') continue;
-              if (['checkbox','radio'].includes(el.type) ? el.checked !== el.defaultChecked :
-                  el.value !== el.defaultValue || (el.type === 'password' && el.value)) return false;
-            }
-            for (const select of doc.querySelectorAll('select')) {
-              const options = Array.from(select.options);
-              const defaults = options.filter(o => o.defaultSelected);
-              if (!defaults.length && !select.multiple && select.size <= 1) {
-                if (select.selectedIndex > 0) return false;
-              } else if (options.some(o => o.selected !== o.defaultSelected)) return false;
-            }
-            for (const frame of doc.querySelectorAll('iframe')) {
-              if (frame.contentDocument && !clean(frame.contentDocument)) return false;
-            }
-            return Array.from(doc.querySelectorAll('video,audio')).every(v => v.paused);
-          }
-          return clean(document);
-        })()
-        """
-        tab.evaluateJavaScript(safe, in: nil, in: .defaultClient) { [weak self, weak tab] result in
+        tab.evaluateJavaScript(cleanScript, in: nil, in: .defaultClient) { [weak self, weak tab] result in
             guard let self, let tab else { return }
             tab.checkingIdle = false
             guard case .success(let value) = result, value as? Bool == true,
@@ -1995,6 +1993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let total = min(total, maxUnread), last = feedBeside.updateValue(total, forKey: id)
         if total == shown, !trustedFeeds.contains(id.uuidString) { trustedFeeds.insert(id.uuidString) }
         guard trustedFeeds.contains(id.uuidString), last != total, unreadCounts[id] != total else { return }
+        tab.stale = total > shown  // there is mail the page isn't showing
         unreadCounts[id] = total
         refreshUnread()
     }
@@ -2044,6 +2043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         // An inbox repeating itself is not news; the feed may have moved the count on since.
         if tab.service == .mail, tab.provider == .google {
             if tab.counted == n { return }
+            if n >= unreadCounts[tab.profileID] ?? 0 { tab.stale = false }  // it has caught up
             // Compared while both are fresh, rather than at the next minute.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak tab] in
                 guard let self, let tab, tab.counted == n, let p = self.profiles.first(where: { $0.id == tab.profileID }),
@@ -2067,17 +2067,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    /// Marks every open inbox and chat out of date: one out of sight reloads now, the one
+    /// you're looking at when you next click it or come back to the window.
+    func afterWake() {
+        for t in tabs.values where (t.service == .mail || t.service.standalone) && !bursting.contains("\(t.profileID.uuidString)/\(t.service.rawValue)") {
+            t.stale = true
+            if !onScreen(t) { refreshIfStale(t) }
+        }
+    }
+
     /// Whether a view is actually in front of you: selected, in a window that is showing.
     func onScreen(_ tab: Tab) -> Bool {
         tab === currentTab && window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
     }
 
-    /// Reloads a Messenger view that may be out of date, but only when that loses nothing:
-    /// it must be on Messenger itself (not a Facebook sign-in or check page) and nothing
-    /// may be typed in its message box. Otherwise it stays marked and is tried again later.
+    /// Loads a mail or chat view again when it may be out of date, but only when that loses
+    /// nothing: it must be on its own site (not a sign-in or check page), Gmail on its inbox
+    /// list, and nothing may be typed in it. Otherwise it stays marked and is tried again later.
     func refreshIfStale(_ tab: Tab) {
-        guard tab.stale, tab.service == .messenger, !tab.isLoading,
-              tab.url?.host?.lowercased() == Service.messenger.host else { return }
+        guard tab.stale, tab.service == .mail || tab.service.standalone, !tab.isLoading, let url = tab.url,
+              url.host?.lowercased() == tab.provider.host(tab.service) else { return }
+        // Reloading a message being read would only lose your place in it.
+        if tab.service == .mail, tab.provider == .google, let place = url.fragment, !place.isEmpty, place != "inbox" { return }
+        // Chats keep a video or two playing, so only what you have typed counts there.
         let draftless = """
         (function () {
           var boxes = document.querySelectorAll('[contenteditable="true"], textarea');
@@ -2087,12 +2099,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
           return true;
         })()
         """
-        tab.evaluateJavaScript(draftless) { [weak self, weak tab] result, _ in
-            guard let self, let tab, tab.stale, result as? Bool == true,
+        tab.evaluateJavaScript(tab.service == .mail ? cleanScript : draftless, in: nil, in: .defaultClient) { [weak self, weak tab] result in
+            guard let self, let tab, tab.stale, case .success(let value) = result, value as? Bool == true,
                   self.tabs.values.contains(where: { $0 === tab }) else { return }
             tab.stale = false
             tab.loadedAt = Date()
-            tab.reload()
+            self.reloadPage(tab)
         }
     }
 

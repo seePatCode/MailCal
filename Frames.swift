@@ -153,6 +153,10 @@ extension AppDelegate {
 
     @discardableResult
     func cover(_ k: String) -> Bool {
+        if outdated(k) {
+            dropFrame(animated: false)
+            return false
+        }
         if frameView?.key == k { return true }
         dropFrame(animated: false)
         let scale = window.backingScaleFactor, size = container.bounds.size
@@ -163,6 +167,17 @@ extension AppDelegate {
         edges[k] = edges[k] ?? topEdge(of: image)
         return true
     }
+
+    /// The number on the sidebar entry or profile that a view's key stands for.
+    private func badge(_ k: String) -> Int {
+        let parts = k.split(separator: "/")
+        guard parts.count == 2, let id = UUID(uuidString: String(parts[0])), let s = Int(parts[1]).flatMap(Service.init) else { return 0 }
+        return s == .mail ? unreadCounts[id] ?? 0 : s.standalone ? textCounts[k] ?? 0 : 0
+    }
+
+    /// Whether something arrived after a view's picture was taken. Showing it would hide
+    /// the very thing its badge announces.
+    func outdated(_ k: String) -> Bool { badge(k) > framedCounts[k] ?? 0 }
 
     /// The first thing drawn when MailCal opens: the window as you left it. Making the page's
     /// own view takes longer than all of this, so it comes after.
@@ -251,7 +266,7 @@ extension AppDelegate {
     func picture(_ tab: Tab, leaving: Bool = false) {
         guard frames.on, tab.ready, tab.failure == nil, tab === currentTab || leaving, findBar.isHidden,
               window.isVisible, !window.isMiniaturized, let k = tabs.first(where: { $0.value === tab })?.key else { return }
-        let dark = isDark
+        let dark = isDark, count = badge(k)
         // Taken first, as the view may be about to be hidden, and kept only if it is worth it.
         let how = WKSnapshotConfiguration()
         how.afterScreenUpdates = false
@@ -260,6 +275,8 @@ extension AppDelegate {
             tab.evaluateJavaScript(readinessScript) { state, _ in
                 guard let self, state as? String == "home", self.tabs[k] === tab else { return }
                 self.frames.save(image, for: k, dark: dark)
+                self.framedCounts[k] = count
+                UserDefaults.standard.set(self.framedCounts, forKey: "framedCounts")
             }
         }
     }

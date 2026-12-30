@@ -85,6 +85,60 @@ badges.feedBeside[gmailID] = nil
 for total in [40, 41] { badges.compareFeed(gmailID, total, with: gmailTab) }
 badge(badges.unreadCounts[gmailID], 2, "a feed that never agreed with the page")
 
+// A page known to be behind its badge is loaded again, when that loses nothing.
+var reloaded: [Service] = []
+badges.reloadPage = { reloaded.append($0.service) }
+func behind(_ html: String, _ address: String = "https://mail.google.com/mail/u/0/#inbox") -> Tab {
+    if let old = badges.tabs[gmailKey] { badges.close(old, key: gmailKey) }
+    let view = badges.tab(badges.profiles[0], .mail)
+    view.stopLoading()
+    view.loadHTMLString(html, baseURL: URL(string: address))
+    let limit = Date().addingTimeInterval(8)
+    repeat { spin(0.1) } while Date() < limit && (view.isLoading || view.url?.fragment != URL(string: address)!.fragment)
+    badges.feedBeside[gmailID] = nil
+    badges.setCount(1, for: view)
+    badges.compareFeed(gmailID, 1, with: view)  // the feed agrees once, so it is believed
+    return view
+}
+func reloads(_ view: Tab, feed: Int) -> Int {
+    reloaded = []
+    badges.compareFeed(gmailID, feed, with: view)
+    badges.refreshIfStale(view)
+    spin(0.5)
+    return reloaded.count
+}
+badge(reloads(behind("<p>inbox"), feed: 2), 1, "Gmail behind its badge")
+badge(reloads(behind("<p>inbox"), feed: 0), 0, "Gmail read elsewhere needs no reload")
+badge(reloads(behind("<div contenteditable=true>unsent</div>"), feed: 2), 0, "Gmail with a draft")
+badge(reloads(behind("<input type=text><script>document.querySelector('input').value='a@b.c'</script>"), feed: 2), 0, "Gmail with a typed address")
+badge(reloads(behind("<p>a message", "https://mail.google.com/mail/u/0/#inbox/FMfcgzQbfVkqLmNpRsTvWxYz"), feed: 2), 0, "Gmail while a message is being read")
+let late = behind("<p>inbox")
+reloaded = []
+badges.compareFeed(gmailID, 2, with: late)
+badges.setCount(2, for: late)  // the page catches up by itself
+badges.refreshIfStale(late)
+spin(0.5)
+badge(reloaded.count, 0, "Gmail that caught up")
+// Sleep cuts every page's connection, whether or not its count has moved.
+let asleep = behind("<p>inbox")
+reloaded = []
+badges.afterWake()
+spin(0.5)
+badge(reloaded.filter { $0 == .mail && !asleep.stale }.count, 1, "Gmail after the Mac slept")
+for t in badges.tabs.values { t.stale = false }
+badges.reloadPage = { $0.reload() }
+
+// The last picture of a view must not stand in front of mail that arrived after it was taken.
+badges.unreadCounts[gmailID] = 1
+badges.framedCounts[gmailKey] = 1
+expect(!badges.outdated(gmailKey), "an up to date picture was refused")
+badges.unreadCounts[gmailID] = 2
+expect(badges.outdated(gmailKey), "a picture from before the new mail was kept")
+badges.textCounts[messengerKey] = 1
+badges.framedCounts[messengerKey] = nil
+expect(badges.outdated(messengerKey), "a chat picture of unknown age hid a new message")
+badges.framedCounts[gmailKey] = nil
+
 // Category tabs decide which feed counts the same mail as the page.
 let savedFeeds = UserDefaults.standard.stringArray(forKey: "wholeInboxFeed")
 for (html, whole) in [("<table><tr class=zA><td>m</table>", true), ("<div role=tab aria-label='Primary, 3 new'></div>", false), ("<p>loading", false)] {

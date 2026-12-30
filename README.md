@@ -30,6 +30,10 @@ Hostinger.
   open behind the scenes stops updating, so when the count rises while you aren't
   looking, and after the Mac wakes, MailCal reloads it for you, unless you have
   something typed in its message box.
+- **A page that has fallen behind loads again.** If the unread feed counts more than an open
+  Gmail page shows, and after the Mac wakes, MailCal reloads the page: at once if you can't
+  see it, otherwise when you next click it or come back to the window. It leaves alone a page
+  with something typed in it, and a message you are reading.
 - **Links open in Chrome.** A link you click that leads outside the mail and calendar
   sites opens in Chrome, in the Chrome profile you matched to that MailCal profile. If
   Chrome isn't installed, your default browser is used. Redirects, such as a company
@@ -109,7 +113,8 @@ altogether. Only profiles you have opened yourself are ever checked.
 
 - **Pictures.** A view that has to load again shows a picture of how it last looked until its
   list is really on screen. The picture can be up to three days old and ignores clicks. Turn it
-  off with **MailCal → Show Last View While Loading**, which also deletes the pictures.
+  off with **MailCal → Show Last View While Loading**, which also deletes the pictures. A picture taken before the newest unread
+  mail or chat arrived is not shown.
 - **Resting the pointer** on a sidebar button starts loading that view. If you don't open it
   within eight seconds it is thrown away.
 - **Dock menu.** Right-click the Dock icon for the latest unread mail and chats, without loading
