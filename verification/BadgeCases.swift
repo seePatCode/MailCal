@@ -183,6 +183,80 @@ for (k, t) in badges.tabs { badges.close(t, key: k) }
 expect(wrong.isEmpty, "badge mismatches:\n  " + wrong.joined(separator: "\n  "))
 print("PASS badges")
 
+// Notifications can be turned off for each view by itself, whichever way the news arrives:
+// from an open page, the unread feed or a hidden check, and with the window closed too.
+let alerts = AppDelegate()
+alerts.window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+alerts.store = { _ in .nonPersistent() }
+alerts.memory = .low
+alerts.profiles = [Profile(id: UUID(), name: "loud", messenger: true), Profile(id: UUID(), name: "muted", messenger: true, muted: [0])]
+alerts.service = .calendar
+var heard: [String] = []
+alerts.posted = { heard.append($0) }
+func news(_ i: Int, _ s: Service, _ how: String) -> Bool {
+    let p = alerts.profiles[i], k = alerts.key(p, s)
+    heard = []
+    if how == "feed" {
+        for ids in [["a"], ["a", "b"]] {
+            alerts.feedArrived(p.id, status: 200, xml: "<fullcount>\(ids.count)</fullcount>" + ids.map { "<entry><id>\($0)</id></entry>" }.joined())
+        }
+        alerts.feedSeen[p.id] = nil
+    } else {
+        let view = alerts.tab(p, s)
+        view.stopLoading()
+        view.loadHTMLString("<p>page", baseURL: alerts.profiles[i].kind.home(s))
+        let limit = Date().addingTimeInterval(8)
+        repeat { spin(0.1) } while Date() < limit && (view.isLoading || view.url?.host != p.kind.host(s))
+        if how == "page" {
+            view.evaluateJavaScript("new Notification('hello'); 0")
+            spin(0.5)
+            alerts.close(view, key: k)
+        } else {
+            if s == .mail { alerts.unreadCounts[p.id] = 1 } else { alerts.textCounts[k] = 1 }
+            alerts.bursting = [k]
+            alerts.burstSeen[k] = 2
+            alerts.endBurst(view, key: k)
+        }
+    }
+    return heard.contains { $0.hasPrefix("\(p.id.uuidString)|\(s.rawValue)|") }
+}
+let routes: [(Service, String)] = [(.mail, "page"), (.mail, "feed"), (.mail, "check"), (.calendar, "page"), (.messenger, "page"), (.messenger, "check")]
+func mismatched(_ i: Int, silent: Set<Int>) -> [String] {
+    routes.filter { news(i, $0.0, $0.1) == silent.contains($0.0.rawValue) }.map { "\(alerts.profiles[i].name) \($0.0.label) by \($0.1)" }
+}
+var misheard = mismatched(0, silent: []) + mismatched(1, silent: [0])
+badge(alerts.unreadCounts[alerts.profiles[1].id], 2, "a muted inbox is still counted")
+expect(misheard.isEmpty && wrong.isEmpty, "notifications that ignored their setting:\n  " + (misheard + wrong).joined(separator: "\n  "))
+// The switches themselves: the menu bar lists every view, and a right-click has the same ones.
+alerts.rebuildSidebar()
+alerts.refreshProfileUI()
+func switches() -> [NSMenuItem] { alerts.profilesMenu.items.first { $0.title == "Show Notifications From" }!.submenu!.items.filter { $0.action != nil } }
+func flip(_ entry: NSMenuItem) { _ = entry.target!.perform(entry.action!, with: entry) }
+func ticks() -> [Bool] { switches().map { $0.state == .on } }
+expect(switches().map(\.title) == ["Mail", "Calendar", "Messenger", "Mail", "Calendar", "Messenger"], "notification switches: \(switches().map(\.title))")
+expect(ticks() == [true, true, true, false, true, true], "a switch misstates its setting")
+flip(switches()[3])
+flip(switches()[2])
+expect(ticks() == [true, true, false, true, true, true] && alerts.profiles[1].muted == nil, "a switch changed the wrong view")
+misheard = mismatched(0, silent: [3]) + mismatched(1, silent: [])
+expect(misheard.isEmpty, "after switching:\n  " + misheard.joined(separator: "\n  "))
+func rightClick(_ row: Int) -> [NSMenuItem] {
+    let frame = alerts.railRows[row].frame
+    return alerts.profileMenu(at: NSPoint(x: frame.midX, y: frame.minY + 28))!.items.filter { $0.title.hasSuffix("Notifications") }
+}
+expect(rightClick(1).map(\.title) == ["Show Mail Notifications", "Show Calendar Notifications"] && rightClick(2).map(\.state) == [.off], "right-click switches")
+flip(rightClick(1)[1])
+flip(rightClick(2)[0])
+expect(ticks() == [true, true, true, true, false, true], "a right-click switch changed the wrong view")
+// The window-closed program goes by the same rule, from what is saved for it.
+let passed = try! JSONDecoder().decode(Handoff.self, from: JSONEncoder().encode(alerts.handoff()))
+let quietID = alerts.profiles[1].id.uuidString
+expect(passed.silenced(quietID + "|1|n1") && !passed.silenced(quietID + "|0|feed.a") && !passed.silenced("test"), "the setting was lost with the window closed")
+// Profiles saved before this existed still load, with everything on.
+let older = try! JSONDecoder().decode([Profile].self, from: Data("[{\"id\":\"\(quietID)\",\"name\":\"old\"}]".utf8))
+expect(older[0].muted == nil, "older profiles")
+print("PASS notifications")
+
 // The app's own look: what each state must show, and when nothing may move.
 let looks = AppDelegate()
 looks.store = { _ in .nonPersistent() }

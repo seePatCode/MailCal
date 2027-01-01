@@ -210,6 +210,7 @@ struct Handoff: Codable {
         var hidden: Bool       // leave its mail out of the badge
         var opened: Bool
         var chats: [Int]       // services checked by opening their page briefly
+        var muted: [Int]?      // services that post no notifications
     }
     var accounts: [Account] = []
     var background = true
@@ -228,6 +229,14 @@ struct Handoff: Codable {
             sum + (a.hidden ? 0 : counts["\(a.id.uuidString)/0"] ?? 0)
                 + a.chats.reduce(0) { $0 + (counts["\(a.id.uuidString)/\($1)"] ?? 0) }
         }
+    }
+
+    /// Whether the view a notification comes from has its notifications turned off. Ids start
+    /// "<profile>|<service>|"; anything else, such as the test notification, always shows.
+    func silenced(_ nid: String) -> Bool {
+        let parts = nid.split(separator: "|")
+        guard parts.count >= 3, let s = Int(parts[1]) else { return false }
+        return accounts.first { $0.id.uuidString == parts[0] }?.muted?.contains(s) == true
     }
 
     static func load() -> Handoff? {

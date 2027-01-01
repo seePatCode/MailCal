@@ -14,6 +14,7 @@ struct Profile: Codable {
     var messenger: Bool?  // show Facebook Messenger, kept in this profile's storage
     var provider: Provider?  // nil means Google, so profiles saved before this existed still load
     var hideUnread: Bool?  // leave this profile's unread mail out of the sidebar, menu and Dock counts
+    var muted: [Int]?  // the views (Service raw values) that post no notifications
     var kind: Provider { provider ?? .google }
     /// Messages is Google's, opt-in per profile, and gets its own entry in the sidebar.
     var hasTexts: Bool { kind == .google && messages == true }
@@ -548,6 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let container = NSView()
     var store = { (id: UUID) in WKWebsiteDataStore(forIdentifier: id) }  // tests swap in an empty one
     var reloadPage: (Tab) -> Void = { $0.reload() }  // tests only count these
+    var posted: ((String) -> Void)?  // tests collect the ids of notifications here instead of posting them
     /// The badge each view's last picture was taken with.
     var framedCounts = UserDefaults.standard.dictionary(forKey: "framedCounts") as? [String: Int] ?? [:]
     let sidebar = NSVisualEffectView()
@@ -1207,10 +1209,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         hoverRow(at: hoverPoint)
     }
 
-    /// The right-click menu for the profile drawn at a point in the sidebar.
+    /// A tick for whether one view of one profile posts notifications.
+    func alertItem(_ title: String, _ i: Int, _ s: Service) -> NSMenuItem {
+        let entry = item(title, #selector(toggleAlerts(_:)))
+        entry.representedObject = [i, s.rawValue]
+        entry.state = profiles[i].muted?.contains(s.rawValue) == true ? .off : .on
+        return entry
+    }
+
+    /// The right-click menu for the profile or chat drawn at a point in the sidebar.
     func profileMenu(at point: NSPoint) -> NSMenu? {
-        guard let i = profileRows.firstIndex(where: { $0.contains(point) }), profiles.indices.contains(i) else { return nil }
         let menu = NSMenu()
+        if let (i, chat) = railRows.first(where: { $0.frame.contains(point) })?.chat {
+            menu.addItem(alertItem("Show Notifications", i, chat))
+            return menu
+        }
+        guard let i = profileRows.firstIndex(where: { $0.contains(point) }), profiles.indices.contains(i) else { return nil }
         let counting = item("Show Unread Count", #selector(toggleUnread(_:)))
         counting.state = profiles[i].hideUnread == true ? .off : .on
         let links = NSMenuItem(title: "Links Open In", action: nil, keyEquivalent: "")
@@ -1234,6 +1248,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             if entry !== links { entry.representedObject = i }
             menu.addItem(entry)
         }
+        menu.insertItem(alertItem("Show Mail Notifications", i, .mail), at: 1)
+        menu.insertItem(alertItem("Show Calendar Notifications", i, .calendar), at: 2)
         return menu
     }
 
@@ -1369,6 +1385,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let background = item("Check All Profiles in Background", #selector(toggleBackground))
         background.state = backgroundCheck ? .on : .off
         profilesMenu.addItem(background)
+        let alertsItem = NSMenuItem(title: "Show Notifications From", action: nil, keyEquivalent: "")
+        let alerts = NSMenu()
+        for (i, p) in profiles.enumerated() {
+            alerts.addItem(.sectionHeader(title: p.name))
+            for s in [Service.mail, .calendar] + p.chats { alerts.addItem(alertItem(s.label, i, s)) }
+        }
+        alertsItem.submenu = alerts
+        profilesMenu.addItem(alertsItem)
         let serviceItem = NSMenuItem(title: "Mail Service for \(profiles[current].name)", action: nil, keyEquivalent: "")
         let services = NSMenu()
         for (i, kind) in Provider.allCases.enumerated() {
@@ -1832,7 +1856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         var h = Handoff()
         h.accounts = profiles.map {
             Handoff.Account(id: $0.id, google: $0.kind == .google, name: $0.name, hidden: $0.hideUnread == true,
-                            opened: opened.contains($0.id.uuidString), chats: $0.chats.map(\.rawValue))
+                            opened: opened.contains($0.id.uuidString), chats: $0.chats.map(\.rawValue), muted: $0.muted)
         }
         h.background = backgroundCheck
         h.sound = notificationSound
@@ -2282,6 +2306,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         refreshUnread()
         saveState()
     }
+    /// Turns one view's notifications off or on. Its count and checking carry on either way.
+    @objc func toggleAlerts(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [Int], pair.count == 2, profiles.indices.contains(pair[0]) else { return }
+        let muted = Set(profiles[pair[0]].muted ?? []).symmetricDifference([pair[1]])
+        profiles[pair[0]].muted = muted.isEmpty ? nil : muted.sorted()
+        refreshProfileUI()
+        saveState()
+    }
     /// Sets which Chrome profile a profile's links open in; empty means the last-used window.
     @objc func setLinkProfile(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? [Any], let i = pair.first as? Int,
@@ -2627,6 +2659,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func notify(id: String, title: String, body: String, subtitle: String?, onDenied: (() -> Void)? = nil) {
+        guard !handoff().silenced(id) else { return }  // the same rule as when the window is closed
+        if let posted { return posted(id) }
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             guard granted else {

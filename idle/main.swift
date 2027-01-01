@@ -19,12 +19,13 @@ func askWebKit(_ arguments: [String], limit: TimeInterval) -> String? {
     return p.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil
 }
 
-func announce(_ id: String, _ title: String, _ body: String, _ subtitle: String?, sound: Bool) {
+func announce(_ id: String, _ title: String, _ body: String, _ subtitle: String?, _ state: Handoff) {
+    guard !state.silenced(id) else { return }
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
     if let subtitle { content.subtitle = subtitle }
-    if sound { content.sound = .default }
+    if state.sound { content.sound = .default }
     let sent = DispatchSemaphore(value: 0)
     UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
         if let error { NSLog("MailCal: couldn't post notification (%@)", error.localizedDescription) }
@@ -74,7 +75,7 @@ func check() {
         report()  // saved before announcing, so a click that ends this check can't repeat it
         for mail in fresh.prefix(3) {
             announce("\(a.id.uuidString)|0|feed.\(mail.id)", String(mail.from.prefix(200)), String(mail.subject.prefix(500)),
-                     several ? a.name : nil, sound: state.sound)
+                     several ? a.name : nil, state)
         }
     }
     guard let every = pageCheckInterval(), let key = state.dueBurst(at: now, every: every) else { return }
@@ -97,7 +98,7 @@ func check() {
     if let before, n > before, let a = state.accounts.first(where: { $0.id.uuidString == parts[0] }) {
         announce("\(parts[0])|\(parts[1])|burst.\(Int(now.timeIntervalSince1970))",
                  parts[1] == "0" ? "New mail" : "New in \(parts[1] == "2" ? "Messages" : "Messenger")",
-                 "\(n) unread", several ? a.name : nil, sound: state.sound)
+                 "\(n) unread", several ? a.name : nil, state)
     }
 }
 

@@ -40,7 +40,9 @@ Hostinger.
   single sign-on page, stay inside the app.
 - **Notifications.** Web notifications from the mail and calendar pages are forwarded
   to native macOS notifications. Turn off **MailCal → Play Notification Sound** to
-  keep the banners but lose the sound.
+  keep the banners but lose the sound. **Profiles → Show Notifications From** turns them
+  on or off for each profile's Mail, Calendar, Messages and Messenger separately, as does
+  right-clicking an entry in the sidebar. Unread counts carry on either way.
 - **Default mail app.** MailCal can register for `mailto:` links. For a Gmail profile
   it opens a filled-in compose window; for a Hostinger profile it only brings the
   mailbox forward, because Hostinger has no address that starts a message.
@@ -150,7 +152,7 @@ altogether. Only profiles you have opened yourself are ever checked.
   it reads the cookies WebKit saved for that profile and sends them only to
   `https://mail.google.com`, refusing redirects. They are not copied anywhere. Turning off
   background checking stops this.
-- **Notification permission is for the whole app**, not per profile.
+- **macOS's notification permission is for the whole app.** Choosing between profiles is done in MailCal.
 - **Starting an email from a link reloads Gmail**, so an unsaved change in that inbox
   view is lost.
 - **If Gmail's unread feed isn't available for an account**, MailCal falls back to
